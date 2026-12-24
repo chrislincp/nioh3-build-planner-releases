@@ -14,19 +14,11 @@
 
 ## 下载与安装
 
-### 直接下载（推荐）
-
-- **最新版本（v0.1.0）Windows x64 安装包**：[nioh3-build-planner-0.1.0-windows-x64-setup.exe](https://github.com/chrislincp/nioh3-build-planner-releases/releases/download/desktop-v0.1.0/nioh3-build-planner-0.1.0-windows-x64-setup.exe)
-- **发布页面与历史版本**：[v0.1.0 发布详情](https://github.com/chrislincp/nioh3-build-planner-releases/releases/tag/desktop-v0.1.0) ｜ [全部 Releases](https://github.com/chrislincp/nioh3-build-planner-releases/releases)
-- **v0.1.0 安装包 SHA-256**：`f5392d3c32e72bef0dd3243147ec04851b5daf13f2b523984ef57caaa49463a9`
-
-> 说明：Releases 中的 `desktop-stable` 预发布标签仅用于客户端内置自动更新频道清单（`latest.json`），手动下载请始终选择标有 **Latest** 的正式版本（`desktop-vX.Y.Z`）。
-
-### 安装与更新步骤
-
-1. 下载最新版 Windows 安装包（`nioh3-build-planner-*-windows-x64-setup.exe`）。
+1. 前往 **[最新版发布页（Latest）](https://github.com/chrislincp/nioh3-build-planner-releases/releases/latest)** 或 **[全部 Releases](https://github.com/chrislincp/nioh3-build-planner-releases/releases)**，下载最新正式版本的 Windows 安装包（`nioh3-build-planner-*-windows-x64-setup.exe`）。
 2. 双击运行按提示完成安装（支持 Windows 10 / 11 64 位，默认安装在当前用户目录，无需管理员权限；系统通常已自带 WebView2 运行时）。
 3. 后续发布新版本时，客户端启动会自动检查更新（也可在侧栏底部手动检查），经更新签名校验通过后可一键下载安装并重启；也可以直接从 Releases 下载新版安装包覆盖安装。
+
+> 说明：Releases 中的 `desktop-stable` 预发布标签仅用于客户端内置自动更新频道清单（`latest.json`），手动下载请始终选择标有 **Latest** 的正式版本（`desktop-vX.Y.Z`）。
 
 ### 安装时弹出「Windows 已保护你的电脑」怎么办？
 
