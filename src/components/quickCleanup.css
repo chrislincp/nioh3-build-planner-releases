@@ -1,0 +1,222 @@
+.cleanup-entry, .qc-line, .qc-range, .qc-group-title, .qc-actions, .qc-check, .qc-star-mode label, .qc-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+}
+.qc-line { justify-content: space-between; flex-wrap: wrap; }
+.qc-toolbar-right { flex-wrap: wrap; gap: .5rem; }
+dialog.panel.quick-cleanup {
+  width: min(81rem, calc(100vw - 2.5rem));
+  height: min(90dvh, 55rem);
+  overflow: hidden;
+  padding: 1rem 1.2rem;
+}
+.quick-cleanup[open] { display: flex; flex-direction: column; gap: .85rem; }
+.quick-cleanup h2 { margin: 0; font-size: 1.17rem; }
+.quick-cleanup small {
+  display: block;
+  color: var(--muted);
+  font-size: .76rem;
+  line-height: 1.55;
+}
+.quick-cleanup small svg { vertical-align: -2px; }
+.quick-cleanup strong { font-weight: 600; }
+.qc-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: clamp(15rem, 24%, 19rem) minmax(0, 1fr);
+  border-block: 1px solid var(--line);
+  font-size: .84rem;
+}
+.qc-rules, .qc-results {
+  display: flex;
+  flex-direction: column;
+  gap: .7rem;
+  padding-block: .85rem;
+  min-width: 0;
+  min-height: 0;
+}
+.qc-rules {
+  padding-right: 1rem;
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+}
+.qc-rules > * { flex: none; }
+.qc-rules-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+}
+.qc-template-list {
+  margin-top: 0;
+  padding-top: 0;
+  padding-bottom: .6rem;
+  border-top: 0;
+  border-bottom: 1px solid var(--line);
+}
+.qc-save-tpl-box {
+  display: flex;
+  flex-direction: column;
+  gap: .45rem;
+  padding: .6rem .65rem;
+  border: 1px solid var(--accent-border);
+  border-radius: 9px;
+  background: var(--surface-recessed);
+}
+.qc-save-tpl-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: .35rem;
+}
+.qc-star-mode { display: grid; gap: .5rem; border-top: 1px solid var(--line); padding-top: .8rem; }
+.qc-star-mode label, .qc-check { gap: .4rem; cursor: pointer; }
+.qc-star-mode input, .qc-check input { margin: 0; width: .95rem; height: .95rem; accent-color: var(--accent); }
+.qc-priority-list {
+  display: flex;
+  flex-direction: column;
+  gap: .3rem;
+  max-height: 8.5rem;
+  overflow-y: auto;
+  padding: .4rem .45rem;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-recessed);
+}
+.qc-kind-done {
+  color: var(--success-ink);
+  flex: none;
+}
+.qc-priority-item {
+  display: flex;
+  align-items: center;
+  gap: .2rem;
+  font-size: .78rem;
+}
+.qc-priority-rank {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  min-width: 1.15rem;
+}
+.qc-priority-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qc-priority-item button {
+  padding: .15rem .25rem;
+  min-width: 0;
+}
+.qc-results { padding-left: 1rem; }
+.qc-range { gap: .45rem; }
+.qc-range .field { flex: 1; min-width: 0; }
+.qc-range input { flex: 1.55; min-width: 8rem; }
+.qc-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  overscroll-behavior: contain;
+}
+.quick-cleanup button.qc-group-title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  width: 100%;
+  padding: .55rem .8rem;
+  text-align: left;
+  white-space: normal;
+  background: var(--surface-recessed);
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+  outline-offset: -2px;
+}
+.quick-cleanup button.qc-group-title:hover { background: var(--selected); }
+.qc-group-title > svg { flex: none; }
+.qc-group-title b { font-weight: 600; }
+.qc-group-title small { margin-left: auto; white-space: nowrap; }
+.qc-item { border-bottom: 1px solid var(--line); }
+.qc-row {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  padding-right: .6rem;
+  transition: opacity .14s ease, background-color .14s ease;
+}
+.qc-row[data-unchanged=true] {
+  opacity: .74;
+}
+.qc-row:hover, .qc-row[data-expanded=true] {
+  opacity: 1;
+  background: var(--inset);
+}
+.qc-item-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  flex-wrap: wrap;
+}
+.qc-change-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: .02rem .36rem;
+  border-radius: 5px;
+  font-size: .7rem;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.qc-change-badge[data-action=unlock] {
+  background: var(--warning-soft);
+  border: 1px solid var(--warning-border);
+  color: var(--warning-ink);
+}
+.qc-change-badge[data-action=lock] {
+  background: var(--accent-dim);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+}
+.quick-cleanup button.qc-summary {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(8rem, .9fr) minmax(0, 1.5fr) minmax(7.8rem, 1fr) 1rem;
+  gap: .65rem;
+  padding: .65rem .4rem .65rem .8rem;
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border: 0;
+  border-radius: 0;
+  font-size: .81rem;
+  font-weight: 450;
+}
+.quick-cleanup button.qc-summary:hover, .quick-cleanup button.qc-summary[aria-expanded=true] {
+  background: transparent;
+  color: var(--text);
+}
+.qc-flip { flex: none; white-space: nowrap; }
+.qc-group-title[aria-expanded=true] > svg,
+.qc-summary[aria-expanded=true] > svg { transform: rotate(90deg); }
+.qc-summary span svg { vertical-align: -2px; }
+.qc-stars { color: var(--gold-bright); }
+.qc-keep { color: var(--success-ink); }
+.qc-warn { color: var(--warning-ink); }
+.qc-detail { padding: .7rem .85rem; font-size: .79rem; }
+.qc-effects { display: flex; gap: .35rem 1rem; flex-wrap: wrap; margin: .6rem 0 1rem; }
+.qc-peer { display: grid; grid-template-columns: 1rem 7.8rem 8rem 1fr; gap: .4rem; padding: .4rem; }
+.qc-peer[data-current=true] { background: var(--selected); border-radius: 6px; }
+.qc-empty { text-align: center; color: var(--muted); margin: 3rem 1rem; }
+.quick-cleanup footer { font-size: .84rem; }
+.quick-cleanup footer small { margin-top: .2rem; }
+@media (width < 1100px) {
+  .qc-range, .qc-results { gap: .45rem; }
+  .qc-range .dropdown-select { padding-inline: .45rem; font-size: .78rem; }
+  .qc-body { grid-template-columns: 15rem minmax(0, 1fr); }
+  .quick-cleanup .segmented button { padding-inline: .55rem; }
+}

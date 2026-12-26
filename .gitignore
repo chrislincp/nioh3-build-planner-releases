@@ -1,0 +1,35 @@
+# Keep real game data and local evidence outside source control
+/research/
+/samples/
+/backups/
+/exports/
+/local-data/
+SAVEDATA*
+*.sav
+*.bak
+*.dmp
+*.log
+*.bin
+*.BIN
+*.g1t
+*.G1T
+*.zip
+*.7z
+
+# Local development
+*.key
+*.key.pub
+node_modules/
+dist/
+target/
+coverage/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db
+Desktop.ini
+__pycache__/
+
+# Tauri local macOS schema
+/src-tauri/gen/schemas/macOS-schema.json

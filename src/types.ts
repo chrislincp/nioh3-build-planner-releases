@@ -1,0 +1,756 @@
+export type ItemKind =
+  | 'melee_weapon'
+  | 'ranged_weapon'
+  | 'armor'
+  | 'accessory'
+  | 'soul_core'
+  | 'scroll'
+  | 'other';
+
+export type StyleKind = 'samurai' | 'ninja' | 'shared';
+export type ArmorWeight = 'light' | 'medium' | 'heavy';
+export type ItemLocation = 'backpack' | 'storehouse' | 'scrolls';
+export type TemplateScope = 'equipment' | 'soul_cores' | 'scrolls' | 'all';
+export interface ItemEffect {
+  slot: number;
+  prefix: number;
+  effect_id: number;
+  name: string;
+  raw_value: number;
+  formatted_value: string;
+  is_star: boolean;
+  is_grace: boolean;
+  is_set_bonus: boolean;
+  is_fixed: boolean;
+  required_magic?: number;
+  finishing_grace_name?: string;
+  is_tempered: boolean;
+  is_accessory_skill: boolean;
+  is_soul_core_special: boolean;
+  has_flag_0x08: boolean;
+  conflict_pool: number;
+  meta_b9: number;
+  meta_b10: number;
+  recognized: boolean;
+  roll_percent?: number;
+  tail_1?: number;
+}
+
+export interface SoulTalisman {
+  item_id: number;
+  name: string;
+  equip_count: number | null;
+}
+
+export interface InventoryItem {
+  uid: number;
+  inv_index: number;
+  location: ItemLocation;
+  slot_index: number;
+  file_offset: number;
+  item_id: number;
+  appearance_id: number;
+  name: string;
+  category_id: number;
+  category: string;
+  kind: ItemKind;
+  style_hint: StyleKind | null;
+  armor_weight: ArmorWeight | null;
+  base_weight_tenths?: number;
+  armor_remodel?: [number, number];
+  level: number;
+  plus_value: number;
+  rarity: number;
+  rarity_name: string;
+  familiarity_raw: number;
+  flags1: number;
+  flags2: number;
+  locked: boolean;
+  is_new: boolean;
+  is_favourite: boolean;
+  is_crucible: boolean;
+  equipped_samurai_slot: string | null;
+  equipped_ninja_slot: string | null;
+  equipped_onmyo_seat: string | null;
+  soul_core?: {
+    yang: SoulTalisman;
+    yin: SoulTalisman;
+    fixed_effect_ids: [number, number];
+    magic_requirements: [number, number];
+  };
+  referenced_by_sets: string[];
+  effects: ItemEffect[];
+  grace_name: string | null;
+  set_name: string | null;
+  star_count: number;
+  affix_slot_count: number;
+  stat_reqs: number[];
+  has_unknown_fields: boolean;
+  scroll_unlocked: boolean | null;
+  scroll_remaining_attempts: number | null;
+  scroll_clear_count: number | null;
+  scroll_seed?: number | null;
+  scroll_revision?: number | null;
+  scroll_pity?: number | null;
+  scroll_painted?: boolean | null;
+  scroll_raw_flags?: number | null;
+  item_seed?: number;
+  reroll_count?: number;
+  item_raw_flags?: number;
+}
+
+export interface NativeSetItemRef {
+  set_slot: number;
+  slot_label: string;
+  style: StyleKind;
+  item_id: number;
+  inv_index: number;
+  uid: number;
+  name: string;
+  category: string;
+  level: number;
+  plus_value: number;
+  rarity: number;
+  rarity_name: string;
+  is_crucible: boolean;
+  grace_or_set: string | null;
+  star_count: number;
+  present_in: ItemLocation | null;
+  resolved_inv_index: number | null;
+}
+
+export interface ActiveSetCount {
+  name: string;
+  is_grace: boolean;
+  equipped_pieces: number;
+  effective_pieces: number;
+  unlocked_bonuses: string[];
+}
+
+export interface NativeEquipmentSet {
+  index: number;
+  name: string;
+  file_offset: number;
+  items: NativeSetItemRef[];
+  soul_cores: NativeSetItemRef[];
+  attributes: number[] | null;
+  shortcuts: (string | null)[][] | null;
+  missing_count: number;
+  samurai_sets: ActiveSetCount[];
+  ninja_sets: ActiveSetCount[];
+}
+
+export interface LayoutAnchors {
+  scrolls_offset: number | null;
+  storehouse_offset: number | null;
+  backpack_offset: number;
+  equipment_sets_offset: number | null;
+  onmyo_box_offset: number | null;
+  detection_mode: string;
+}
+
+export type Feature = 'locks' | 'transfer' | 'native' | 'rollback' | 'equipment' | 'soul_core' | 'scroll';
+
+export interface CompatibilityReport {
+  build: string | null;
+  latest_verified: string | null;
+  verified: boolean;
+  revision: number;
+  source: 'bundled' | 'cache' | 'remote';
+  mode: 'verified' | 'compatible' | 'read_only';
+  disabled: Partial<Record<Feature, string>>;
+  reason: string | null;
+}
+
+export interface SnapshotCapabilities {
+  transfer_enabled: boolean;
+  read_only: boolean;
+  write_lock_enabled: boolean;
+  bulk_unlock_enabled: boolean;
+  native_set_write_enabled: boolean;
+  lock_bit_verified_live: boolean;
+}
+
+export interface SnapshotStats {
+  total_items: number;
+  backpack_equipment: number;
+  backpack_soul_cores: number;
+  storehouse_equipment: number;
+  scrolls: number;
+  equipped_count: number;
+  locked_count: number;
+  unknown_count: number;
+  native_sets_count: number;
+  unique_uid_verified: boolean;
+  unique_inv_index_verified: boolean;
+}
+
+export interface CharacterStats {
+  level: number;
+  attributes: number[];
+  initial_attributes: number[];
+  amrita?: number | null;
+  max_reachable_level?: number;
+}
+
+export interface SaveSnapshot {
+  source_label: string;
+  fingerprint_sha256: string;
+  checksum_valid: boolean;
+  character: CharacterStats | null;
+  current_shortcuts: (string | null)[][] | null;
+  checksum_seed: number;
+  checksum_stored: number;
+  catalog_source: string;
+  anchors: LayoutAnchors;
+  capabilities: SnapshotCapabilities;
+  stats: SnapshotStats;
+  items: InventoryItem[];
+  native_sets: NativeEquipmentSet[];
+  native_empty_slots: number[];
+}
+
+export interface SetTierBonus {
+  pieces: number;
+  tier_flags?: number | null;
+  prefix: number;
+  name: string;
+  raw_value: number;
+  formatted: string;
+}
+
+export interface SetBonusDef {
+  set_id: number;
+  prefix: number;
+  name: string;
+  is_grace: boolean;
+  bonuses: SetTierBonus[];
+}
+
+export interface EffectTemplateDef {
+  prefix: number;
+  name: string;
+  desc: string;
+  fmt: string;
+  set_id: number;
+}
+
+export interface CodexPayload {
+  source: string;
+  sets: SetBonusDef[];
+  effects: EffectTemplateDef[];
+  consumables: string[];
+  item_count: number;
+  variant_count: number;
+}
+
+export type LockOrigin =
+  | { kind: 'manual' }
+  | { kind: 'unknown' }
+  | { kind: 'workshop'; name: string }
+  | { kind: 'rule'; templates: string[] }
+  | { kind: 'loadout'; sources: string[] };
+
+export interface LedgerEntry {
+  item_id: number | null;
+  uid: number;
+  inv_index: number;
+  item_name: string;
+  origins: LockOrigin[];
+  updated_at_ms: number;
+}
+
+export interface LockLedger {
+  version: number;
+  entries: Record<string, LedgerEntry>;
+}
+
+export interface BackupMeta {
+  game_build: string | null;
+  id: string;
+  created_at_ms: number;
+  reason: string;
+  source_path: string;
+  sha256: string;
+  size_bytes: number;
+  changes_count: number;
+  changes_summary: string[];
+}
+
+export interface GameStatusPayload {
+  nioh3_running: boolean;
+  is_live_steam_save: boolean;
+  current_save_path: string | null;
+  watch_enabled: boolean;
+}
+
+export interface LockPatchOp {
+  uid: number;
+  inv_index: number;
+  set_locked: boolean;
+}
+
+export interface AppliedLockChange {
+  uid: number;
+  inv_index: number;
+  name: string;
+  location: ItemLocation;
+  slot_index: number;
+  flags_file_offset: number;
+  flags_before: number;
+  flags_after: number;
+}
+
+export type TransferDirection = 'to_storehouse' | 'to_backpack';
+
+export interface AppliedTransferChange {
+  uid: number;
+  inv_index: number;
+  name: string;
+  from_location: ItemLocation;
+  from_slot: number;
+  to_location: ItemLocation;
+  to_slot: number;
+}
+
+export interface StagedTransferOp {
+  uid: number;
+  inv_index: number;
+  direction: TransferDirection;
+}
+
+type NativeSlot = Pick<InventoryItem, 'uid' | 'inv_index' | 'item_id'> | null;
+
+export interface NativeLoadout {
+  samurai: NativeSlot[];
+  ninja: NativeSlot[];
+  soul_cores: NativeSlot[];
+  attributes: number[];
+  shortcuts: (string | null)[][];
+}
+
+export type NativeEdit = { index: number; name: string } & (
+  | { action: 'rename' }
+  | { action: 'create'; base_index: number; loadout: NativeLoadout }
+  | { action: 'overwrite'; loadout: NativeLoadout }
+);
+
+export interface StagedLock {
+  locked: boolean;
+  workshop?: string;
+  cleanup?: boolean;
+  bulk?: boolean;
+}
+
+export interface ApplyStagedRequest {
+  cleanup_uids: number[];
+  bulk_unlock: boolean;
+  save_scope: string;
+  workshop_locks: Record<string, string>;
+  native_edits: NativeEdit[];
+  lock_ops: LockPatchOp[];
+  transfer_ops: StagedTransferOp[];
+  delete_native_set_indices: number[];
+  expected_fingerprint_sha256: string;
+}
+
+export interface ApplyStagedResult {
+  profile_saved: boolean;
+  ledger_saved: boolean;
+  compatibility: CompatibilityReport;
+  snapshot: SaveSnapshot;
+  ledger: LockLedger;
+  backups: BackupMeta[];
+  backup_created: BackupMeta;
+  lock_changes: AppliedLockChange[];
+  transfer_changes: AppliedTransferChange[];
+  deleted_native_sets: [number, string][];
+  old_checksum: number;
+  new_checksum: number;
+  total_changed_plaintext_bytes: number;
+}
+
+export interface RollbackOutcome {
+  restored_backup_id: string;
+  pre_rollback_backup_id: string;
+  target_path: string;
+  restored_sha256: string;
+}
+
+export interface RollbackResultPayload {
+  profile_saved: boolean;
+  outcome: RollbackOutcome;
+  compatibility: CompatibilityReport;
+  snapshot: SaveSnapshot;
+  ledger: LockLedger;
+  backups: BackupMeta[];
+}
+
+export interface SaveChangedEvent {
+  path: string;
+  sha256: string;
+  detected_at_ms: number;
+}
+
+export interface ProfileChoice {
+  save_path: string;
+  fingerprint: string;
+  level: number | null;
+  reason?: string;
+  profiles: { scope: string; level: number | null; last_seen: number }[];
+}
+
+export interface ProfileBinding {
+  fingerprint: string;
+  scope: string | null;
+}
+
+export interface LoadedSnapshotPayload {
+  is_backup_copy: boolean;
+  save_scope: string;
+  read_only_reason: string | null;
+  compatibility: CompatibilityReport;
+  snapshot: SaveSnapshot;
+  codex: CodexPayload;
+  elapsed_ms: number;
+  save_path: string | null;
+  is_live_steam_save: boolean;
+  ledger: LockLedger;
+  backups: BackupMeta[];
+}
+
+export interface SaveCandidate {
+  label: string;
+  path: string;
+}
+
+export interface ScrollValueOption {
+  raw_value: number;
+  label: string;
+}
+
+export interface ScrollPoolOption {
+  prefix: number;
+  name: string;
+  category: number;
+  conflict_lo: number;
+  conflict_hi: number;
+  min_raw_value: number;
+  max_raw_value: number;
+  min_formatted: string;
+  max_formatted: string;
+  values?: ScrollValueOption[];
+  is_star: boolean;
+  is_special_pool: boolean;
+}
+
+export interface ScrollTargetInput {
+  prefix: number;
+  min_raw_value: number | null;
+  require_star: boolean;
+}
+
+export interface ScrollPlanRequest {
+  targets: ScrollTargetInput[];
+  protected_slots: number[];
+  max_steps: number;
+  max_nodes: number;
+  max_routes: number;
+}
+
+export type ScrollAction =
+  | { type: 'keep' }
+  | { type: 'replace'; slot: number };
+
+export interface FormattedCandidate {
+  slot: number;
+  effect_id: number;
+  prefix: number;
+  name: string;
+  raw_value: number;
+  formatted_value: string;
+  roll: number;
+  is_star: boolean;
+  is_special_pool: boolean;
+}
+
+export interface FormattedSlot {
+  slot: number;
+  prefix: number;
+  effect_id: number;
+  name: string;
+  raw_value: number;
+  formatted_value: string;
+  roll: number;
+  is_fixed: boolean;
+  is_star: boolean;
+  is_grace: boolean;
+  is_special_pool: boolean;
+  matched_target: boolean;
+}
+
+export interface PaintingTicket {
+  pity: number;
+  draw: number;
+  threshold: number;
+  success: boolean;
+}
+
+export interface PaintingOutcome {
+  eligible: boolean;
+  ticket: PaintingTicket;
+  will_succeed: boolean;
+}
+
+export interface PlanStepDetail {
+  round: number;
+  action: ScrollAction;
+  action_label: string;
+  candidates: FormattedCandidate[];
+  finishing_triggered?: boolean;
+  finishing_grace?: FormattedCandidate | null;
+  finishing_new_rarity?: number | null;
+  painting_triggered: boolean;
+  painting_effect: FormattedCandidate | null;
+  resulting_slots: FormattedSlot[];
+  matched_targets: number;
+}
+
+export interface PlannedRoute {
+  complete: boolean;
+  total_reroll_steps: number;
+  total_clears_including_unlock: number;
+  replace_count: number;
+  refills_needed: number;
+  matched_targets: number;
+  target_count: number;
+  matched_value_sum: number;
+  steps: PlanStepDetail[];
+  final_slots: FormattedSlot[];
+}
+
+export interface ScrollInspectPayload {
+  game_build: string;
+  supported: boolean;
+  unsupported_reason: string | null;
+  unlocked: boolean;
+  painted: boolean;
+  remaining_attempts: number;
+  clear_count: number;
+  pity: number;
+  seed_hex: string;
+  painting_eligible: boolean;
+  painting_clears_needed: number | null;
+  finishing_clears_needed: number | null;
+  finishing_grace_name?: string | null;
+  finishing_new_rarity?: number | null;
+  current_slots: FormattedSlot[];
+  next_round_preview: FormattedCandidate[];
+  eligible_targets: ScrollPoolOption[];
+}
+
+export interface ScrollPlanResponse {
+  game_build: string;
+  feasible: boolean;
+  infeasibility_reason: string | null;
+  already_satisfied: boolean;
+  requires_unlock_clear: boolean;
+  cancelled: boolean;
+  searched_nodes: number;
+  exact_depth_reached: number;
+  painting_clears_needed: number | null;
+  next_round_preview: FormattedCandidate[];
+  next_round_painting: PaintingOutcome;
+  routes: PlannedRoute[];
+}
+
+export interface DetectedPaths {
+  game_archive_dir: string | null;
+  unpacked_dir: string | null;
+  has_embedded_catalog: boolean;
+  save_candidates: SaveCandidate[];
+  recovery_backups: SaveCandidate[];
+}
+
+// =========================================================================
+// Soul Core Shrine Reroll Planner Types
+// =========================================================================
+
+export interface SoulCoreOfferView {
+  offer_index: number;
+  effect_id: number;
+  group_key: number;
+  name: string;
+  formatted_value: string;
+  roll: number;
+  raw_value: number;
+  is_star: boolean;
+}
+
+export interface SoulCoreSlotInspect {
+  slot: number;
+  effect_id: number;
+  group_key: number;
+  name: string;
+  formatted_value: string;
+  is_fixed: boolean;
+  is_star: boolean;
+  editable: boolean;
+  current_offers: SoulCoreOfferView[];
+}
+
+export interface SoulCorePoolOption {
+  group_key: number;
+  name: string;
+  is_star: boolean;
+  max_formatted_value: string;
+  values: { raw_value: number; label: string }[];
+  category: number;
+  unlocked: boolean;
+}
+
+export interface SoulCoreInspectPayload {
+  game_build: string;
+  supported: boolean;
+  unsupported_reason: string | null;
+  item_id: number;
+  item_seed: number;
+  reroll_count: number;
+  difficulty: number;
+  unlocked_group_count: number;
+  slots: SoulCoreSlotInspect[];
+  eligible_targets: SoulCorePoolOption[];
+}
+
+export interface SoulCoreTarget {
+  group_key: number;
+  min_raw_value: number | null;
+  max_raw_value: number | null;
+}
+
+export interface SoulCorePlanRequest {
+  targets: SoulCoreTarget[];
+  protected_slots: number[];
+  max_steps: number;
+  max_routes: number;
+}
+
+export interface SoulCoreSlotSummary {
+  slot: number;
+  group_key: number;
+  name: string;
+  formatted_value: string;
+  matched: boolean;
+  is_fixed: boolean;
+  is_star: boolean;
+}
+
+export interface SoulCorePlanStep {
+  step: number;
+  reroll_count_before: number;
+  action_kind: 'refresh' | 'replace' | string;
+  target_slot: number | null;
+  chosen_offer_index: number | null;
+  chosen_effect_name: string | null;
+  chosen_value: string | null;
+  chosen_is_star: boolean;
+  slot_offers: SoulCoreOfferView[];
+  slots_after: SoulCoreSlotSummary[];
+}
+
+export interface SoulCorePlanRoute {
+  total_steps: number;
+  replace_count: number;
+  refresh_count: number;
+  matched_targets: number;
+  total_targets: number;
+  complete: boolean;
+  steps: SoulCorePlanStep[];
+}
+
+export interface SoulCorePlanResponse {
+  status: string;
+  message: string;
+  routes: SoulCorePlanRoute[];
+  expanded_states: number;
+  exact_depth_reached: number;
+}
+
+// =========================================================================
+// Equipment Blacksmith Tempering & Grace Seeker Types
+// =========================================================================
+
+export interface OrdinaryTemperOptionView {
+  effect_id: number;
+  group_key: number;
+  name: string;
+  formatted_value: string;
+  requires_manual: boolean;
+  manual_unlocked: boolean;
+}
+
+export interface EquipSlotInspect {
+  slot: number;
+  group_key: number;
+  effect_id: number;
+  name: string;
+  formatted_value: string;
+  role: 'ordinary' | 'grace' | 'set' | 'fixed' | 'star' | 'locked' | string;
+  editable_ordinary: boolean;
+  temper_options: OrdinaryTemperOptionView[];
+}
+
+export interface GraceOptionView {
+  effect_id: number;
+  group_key: number;
+  name: string;
+}
+
+export interface GraceSequenceInfo {
+  grace_slot: number;
+  current: GraceOptionView;
+  next_offer: GraceOptionView | null;
+  status: 'preview' | 'locked' | 'restricted' | 'unsupported' | string;
+  reason: string | null;
+  direct_sequence: GraceOptionView[];
+  cycle_start: number | null;
+  targets: GraceOptionView[];
+}
+
+export interface EquipmentInspectPayload {
+  game_build: string;
+  supported: boolean;
+  unsupported_reason: string | null;
+  item_id: number;
+  item_seed: number;
+  reroll_count: number;
+  rarity: number;
+  difficulty: number;
+  slots: EquipSlotInspect[];
+  grace_info: GraceSequenceInfo | null;
+}
+
+export interface EquipmentGracePlanRequest {
+  target_grace_effect_id: number;
+  allowed_ordinary_slots: number[];
+  include_manual_options: boolean;
+  max_steps: number;
+}
+
+export interface EquipmentGraceMove {
+  step: number;
+  action_kind: 'grace' | 'ordinary' | string;
+  slot: number;
+  effect_id: number;
+  effect_name: string;
+  formatted_value: string;
+  current_grace_name: string;
+  next_grace_offer: string | null;
+}
+
+export interface EquipmentGracePlanResponse {
+  status: string;
+  message: string;
+  moves: EquipmentGraceMove[];
+  expanded_states: number;
+}

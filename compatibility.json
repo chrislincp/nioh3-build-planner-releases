@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "revision": 3,
+  "builds": {
+    "27435997": { "status": "verified", "min_client": "0.1.0" },
+    "27649325": { "status": "verified", "min_client": "0.1.1" }
+  }
+}

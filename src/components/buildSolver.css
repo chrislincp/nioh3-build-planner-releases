@@ -1,0 +1,685 @@
+dialog.panel.build-solver {
+  width: min(82rem, calc(100vw - 2.5rem));
+  height: min(90dvh, 56rem);
+  overflow: hidden;
+  padding: 1rem 1.2rem;
+}
+
+.build-solver[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.8rem;
+}
+
+.build-solver h2 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.build-solver small {
+  display: block;
+  color: var(--muted);
+  font-size: 0.75rem;
+  line-height: 1.48;
+}
+
+.bs-head,
+.bs-foot,
+.bs-section-head,
+.bs-plan-tabs,
+.bs-metrics,
+.bs-set-pills,
+.bs-priority-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.bs-head,
+.bs-foot,
+.bs-section-head,
+.bs-priority-head {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.bs-body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: clamp(19rem, 31%, 23.5rem) minmax(0, 1fr);
+  border-block: 1px solid var(--line);
+  font-size: 0.84rem;
+}
+
+.bs-config,
+.bs-results {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding-block: 0.8rem;
+  min-width: 0;
+  min-height: 0;
+}
+
+.bs-config {
+  padding-right: 1rem;
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+}
+
+.bs-config > * {
+  flex: none;
+}
+
+.bs-results {
+  padding-left: 1rem;
+}
+
+.bs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.bs-section + .bs-section {
+  border-top: 1px solid var(--line);
+  padding-top: 0.62rem;
+}
+
+.bs-section-title {
+  font-size: 0.79rem;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.bs-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.bs-slot-budget {
+  font-size: 0.73rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bs-slot-budget[data-over='true'] {
+  color: var(--error);
+  font-weight: 600;
+}
+
+/* Templates (matches QuickCleanup .qc-template-list / .qc-save-tpl-box) */
+.bs-template-list {
+  margin-top: 0;
+  padding-top: 0;
+  padding-bottom: 0.55rem;
+  border-top: 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.bs-save-tpl-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.58rem 0.65rem;
+  border: 1px solid var(--accent-border);
+  border-radius: 9px;
+  background: var(--surface-recessed);
+}
+
+.bs-save-tpl-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.35rem;
+}
+
+/* Collapsible advanced constraints */
+.bs-more-constraints {
+  margin-top: 0;
+  padding-top: 0.62rem;
+  border-top: 1px solid var(--line);
+}
+
+.bs-more-constraints summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.78rem;
+  color: var(--text-strong);
+}
+
+.bs-more-summary {
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 0.73rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bs-more-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.bs-target-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.45rem 0.52rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-recessed);
+}
+
+.bs-target-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 5.1rem auto;
+  gap: 0.35rem;
+  align-items: end;
+}
+
+.bs-target-row .field {
+  min-width: 0;
+}
+
+.bs-target-row .field > span {
+  display: none;
+}
+
+.bs-target-remove {
+  align-self: center;
+  padding: 0.25rem;
+}
+
+.bs-target-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.bs-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  font-size: 0.78rem;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.bs-check input {
+  margin: 0;
+  width: 0.9rem;
+  height: 0.9rem;
+  accent-color: var(--accent);
+}
+
+.bs-ethereal-check {
+  font-size: 0.74rem;
+  color: var(--rarity-5);
+}
+
+.bs-constraints-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.48rem;
+}
+
+.bs-constraints-grid .field {
+  min-width: 0;
+}
+
+/* Pinned equipment list in left rail */
+.bs-pin-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+
+.bs-pin-row {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.28rem 0.45rem;
+  border-radius: 8px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-dim);
+  font-size: 0.76rem;
+}
+
+.bs-pin-row-slot {
+  color: var(--muted);
+  font-size: 0.72rem;
+  white-space: nowrap;
+}
+
+.bs-pin-row-name {
+  flex: 1;
+  min-width: 0;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bs-pin-row button {
+  padding: 0.12rem 0.22rem;
+  min-width: 0;
+}
+
+/* Pin picker inside right pane */
+.bs-pin-picker-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.bs-pin-picker-bar input {
+  flex: 1;
+  min-width: 12rem;
+}
+
+.bs-pin-slot-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+}
+
+.bs-pin-slot-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  padding: 0.22rem 0.52rem;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-recessed);
+  font-size: 0.75rem;
+  color: var(--text);
+}
+
+.bs-pin-slot-tab[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--selected);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.bs-pin-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  display: inline-block;
+}
+
+.bs-pin-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.bs-pin-candidate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.52rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-recessed);
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.bs-pin-candidate:hover {
+  border-color: var(--accent-border);
+  background: var(--inset);
+}
+
+.bs-pin-candidate[data-pinned='true'] {
+  border-color: var(--accent);
+  background: var(--selected);
+}
+
+.bs-pin-candidate-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+/* Right pane priority switcher */
+.bs-priority-tabs button {
+  gap: 0.35rem;
+}
+
+.bs-priority-badge {
+  font-size: 0.71rem;
+  color: var(--muted);
+  font-weight: 450;
+  font-variant-numeric: tabular-nums;
+}
+
+.bs-priority-tabs button[aria-selected='true'] .bs-priority-badge {
+  color: var(--accent);
+}
+
+.bs-plan-tabs {
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.bs-plan-tab {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.12rem;
+  padding: 0.38rem 0.65rem;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface-recessed);
+  text-align: left;
+  min-width: 7.5rem;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.bs-plan-tab[aria-selected='true'] {
+  border-color: var(--accent);
+  background: var(--selected);
+}
+
+.bs-plan-tab strong {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.bs-plan-tab[aria-selected='true'] strong {
+  color: var(--accent);
+}
+
+.bs-plan-tab span {
+  font-size: 0.72rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bs-summary-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.62rem 0.78rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-recessed);
+}
+
+.bs-set-pills {
+  flex-wrap: wrap;
+  gap: 0.42rem;
+}
+
+.bs-set-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.12rem 0.48rem;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 0.76rem;
+  font-weight: 550;
+}
+
+.bs-set-pill[data-ethereal='true'] {
+  border-color: var(--rarity-5);
+  color: var(--rarity-5);
+}
+
+.bs-metrics {
+  flex-wrap: wrap;
+  gap: 0.42rem 0.95rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.bs-metric-ok {
+  color: var(--success-ink);
+  font-weight: 550;
+}
+
+.bs-metric-warn {
+  color: var(--warning-ink);
+  font-weight: 550;
+}
+
+.bs-pref-hits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.7rem;
+  font-size: 0.75rem;
+  color: var(--gold-bright);
+}
+
+.bs-scroll-area {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 0.15rem;
+  overscroll-behavior: contain;
+}
+
+.bs-slot-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+
+.bs-slot-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.62rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-recessed);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.bs-slot-card:hover {
+  border-color: var(--accent-border);
+  background: var(--inset);
+}
+
+.bs-slot-card[data-expanded='true'] {
+  border-color: var(--accent);
+}
+
+.bs-slot-card[data-empty='true'] {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.bs-slot-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+}
+
+.bs-slot-label {
+  font-size: 0.74rem;
+  color: var(--muted);
+  font-weight: 550;
+}
+
+.bs-slot-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  flex-wrap: wrap;
+}
+
+.bs-slot-action-btn {
+  padding: 0.12rem 0.36rem;
+  font-size: 0.71rem;
+  line-height: 1.35;
+}
+
+.bs-temper-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  padding: 0.24rem 0.45rem;
+  border-radius: 6px;
+  border: 1px solid var(--warning-border);
+  background: var(--warning-soft);
+  color: var(--warning-ink);
+  font-size: 0.73rem;
+  font-weight: 550;
+}
+
+.bs-slot-name-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.bs-slot-name {
+  font-size: 0.85rem;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bs-slot-lv {
+  font-size: 0.73rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.bs-slot-expanded {
+  margin-top: 0.35rem;
+  padding-top: 0.4rem;
+  border-top: 1px dashed var(--line);
+}
+
+.bs-empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 0.65rem;
+  padding: 2rem 1.5rem;
+  color: var(--muted);
+}
+
+.bs-empty-state h3 {
+  margin: 0;
+  font-size: 0.96rem;
+  color: var(--text-strong);
+}
+
+.bs-empty-state p {
+  margin: 0;
+  max-width: 28rem;
+  font-size: 0.82rem;
+  line-height: 1.6;
+}
+
+.bs-quick-presets {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.45rem;
+  margin-top: 0.25rem;
+}
+
+.bs-diag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.bs-diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.72rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-recessed);
+}
+
+.bs-diag-card[data-tone='danger'] {
+  border-color: var(--danger-border);
+  background: var(--danger-soft);
+}
+
+.bs-diag-card[data-tone='warn'] {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+}
+
+.bs-diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.bs-diag-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.bs-diag-card[data-tone='danger'] .bs-diag-title {
+  color: var(--danger-ink);
+}
+
+.bs-diag-card[data-tone='warn'] .bs-diag-title {
+  color: var(--warning-ink);
+}
+
+.bs-diag-detail {
+  margin: 0;
+  font-size: 0.79rem;
+  line-height: 1.55;
+  color: var(--text);
+}
+
+.bs-foot-right {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+@media (width < 1100px) {
+  .bs-body {
+    grid-template-columns: 17.5rem minmax(0, 1fr);
+  }
+  .bs-slot-grid {
+    grid-template-columns: 1fr;
+  }
+}

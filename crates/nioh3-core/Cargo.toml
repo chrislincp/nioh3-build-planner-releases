@@ -1,0 +1,16 @@
+[package]
+name = "nioh3-core"
+version = "0.1.0"
+edition = "2021"
+description = "Save parser, LFMB catalog reader and staged changes for Nioh 3"
+publish = false
+
+[features]
+test-fixtures = []
+
+[dependencies]
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
