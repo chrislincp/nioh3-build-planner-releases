@@ -1238,6 +1238,7 @@ mod tests {
             style_hint: None,
             armor_weight: None,
             base_weight_tenths: None,
+            base_toughness: None,
             armor_remodel: None,
             level: 185,
             plus_value: 0,

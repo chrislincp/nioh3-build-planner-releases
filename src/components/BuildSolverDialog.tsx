@@ -45,6 +45,7 @@ import {
   solveBuild,
   upsertSolverTemplate,
   type AgilityTarget,
+  type ToughnessTarget,
   type DiagnosisAction,
   type SolverLocation,
   type SolverPriorityMode,
@@ -94,6 +95,13 @@ const AGILITY_OPTIONS: readonly SelectOption<AgilityTarget>[] = [
   { value: 'any', label: '不限' },
   { value: 'B', label: 'B 敏 (≤70%)' },
   { value: 'A', label: 'A 敏 (≤30%)' },
+];
+
+const TOUGHNESS_OPTIONS: readonly SelectOption<ToughnessTarget>[] = [
+  { value: 'any', label: '不限' },
+  { value: 'B', label: 'B 韧 (≥130)' },
+  { value: 'A', label: 'A 韧 (≥260)' },
+  { value: 'AA', label: 'AA 韧 (≥320)' },
 ];
 
 const RARITY_OPTIONS: readonly SelectOption<number>[] = [
@@ -198,6 +206,10 @@ export function BuildSolverDialog({
   const [targets, setTargets] = useState<TargetRow[]>(() => [makeTargetRow()]);
   const [allowGraceTemper, setAllowGraceTemper] = useState(DEFAULT_SOLVER_CONFIG.allowGraceTemper);
   const [agility, setAgility] = useState<AgilityTarget>(DEFAULT_SOLVER_CONFIG.agility);
+  const [toughness, setToughness] = useState<ToughnessTarget>(DEFAULT_SOLVER_CONFIG.toughness ?? 'any');
+  const [allowToughnessTemper, setAllowToughnessTemper] = useState<boolean>(
+    DEFAULT_SOLVER_CONFIG.allowToughnessTemper !== false,
+  );
   const [minRarity, setMinRarity] = useState<number>(DEFAULT_SOLVER_CONFIG.minRarity);
   const [location, setLocation] = useState<SolverLocation>(DEFAULT_SOLVER_CONFIG.location);
   const [lockedOnly, setLockedOnly] = useState(DEFAULT_SOLVER_CONFIG.lockedOnly);
@@ -270,6 +282,8 @@ export function BuildSolverDialog({
     );
     setAllowGraceTemper(cfg.allowGraceTemper);
     setAgility(cfg.agility);
+    setToughness(cfg.toughness ?? 'any');
+    setAllowToughnessTemper(cfg.allowToughnessTemper !== false);
     setMinRarity(cfg.minRarity);
     setLocation(cfg.location);
     setLockedOnly(cfg.lockedOnly);
@@ -439,6 +453,8 @@ export function BuildSolverDialog({
       })),
       allowGraceTemper,
       agility,
+      toughness,
+      allowToughnessTemper,
       minRarity,
       location,
       lockedOnly,
@@ -456,6 +472,8 @@ export function BuildSolverDialog({
       activeTargets,
       allowGraceTemper,
       agility,
+      toughness,
+      allowToughnessTemper,
       minRarity,
       location,
       lockedOnly,
@@ -677,6 +695,8 @@ export function BuildSolverDialog({
       subWeaponAsPendant,
       rangedAsPendant,
       agility,
+      toughness,
+      allowToughnessTemper,
       minRarity,
       location,
       lockedOnly,
@@ -715,6 +735,8 @@ export function BuildSolverDialog({
     subWeaponAsPendant,
     rangedAsPendant,
     agility,
+    toughness,
+    allowToughnessTemper,
     minRarity,
     location,
     lockedOnly,
@@ -791,8 +813,14 @@ export function BuildSolverDialog({
       case 'enable_temper':
         setAllowGraceTemper(true);
         break;
+      case 'enable_toughness_temper':
+        setAllowToughnessTemper(true);
+        break;
       case 'relax_agility':
         setAgility('any');
+        break;
+      case 'relax_toughness':
+        setToughness('any');
         break;
       case 'relax_rarity':
         setMinRarity((cur) => (cur >= 5 ? 4 : 0));
@@ -1115,7 +1143,7 @@ export function BuildSolverDialog({
               </div>
             </div>
 
-            {/* Core 2 Constraints */}
+            {/* Core Constraints */}
             <div className="bs-section">
               <div className="bs-constraints-grid">
                 <Select
@@ -1128,6 +1156,15 @@ export function BuildSolverDialog({
                   }}
                 />
                 <Select
+                  label="坚忍度"
+                  value={toughness}
+                  options={TOUGHNESS_OPTIONS}
+                  onChange={(v) => {
+                    markEdited();
+                    setToughness(v);
+                  }}
+                />
+                <Select
                   label="最低品质"
                   value={minRarity}
                   options={RARITY_OPTIONS}
@@ -1137,6 +1174,19 @@ export function BuildSolverDialog({
                   }}
                 />
               </div>
+              {toughness !== 'any' && (
+                <label className="bs-check-row" style={{ marginTop: 8 }}>
+                  <input
+                    type="checkbox"
+                    checked={allowToughnessTemper}
+                    onChange={(e) => {
+                      markEdited();
+                      setAllowToughnessTemper(e.target.checked);
+                    }}
+                  />
+                  <span>计入防具洗坚忍度（头/胸/手/足 +8，腿甲 +11）</span>
+                </label>
+              )}
             </div>
 
             {/* Pinned Required Equipment */}
@@ -1566,6 +1616,10 @@ export function BuildSolverDialog({
                         <span>
                           {sol.agility ? `${sol.agility}敏` : '—'}
                           {sol.weightRatio != null ? ` ${sol.weightRatio.toFixed(1)}%` : ''}
+                          {' · '}
+                          {sol.toughnessTemperNeededSlots.length > 0
+                            ? `坚忍${sol.toughness}→${sol.toughnessPotential}(${sol.toughnessPotentialGrade}韧)`
+                            : `坚忍${sol.toughness}(${sol.toughnessGrade}韧)`}
                           {' · '}神宝{sol.etherealCount}
                           {sol.temperCount > 0 ? ` · 需洗${sol.temperCount}` : ''}
                           {sol.preferredStarTotal > 0 ? ` · ★${sol.preferredStarTotal}` : ''}
@@ -1613,6 +1667,23 @@ export function BuildSolverDialog({
                       {activeSolution.weightTenths != null
                         ? `${(activeSolution.weightTenths / 10).toFixed(1)} / ${(activeSolution.weightLimitTenths / 10).toFixed(1)}（${activeSolution.weightRatio?.toFixed(1)}% · ${activeSolution.agility ?? '—'} 敏）`
                         : '部分装备缺重量数据'}
+                    </span>
+                    <span
+                      title={
+                        activeSolution.toughnessTemperBonus > 0
+                          ? `当前 ${activeSolution.toughness}，防具全洗坚忍度可达 ${activeSolution.toughnessPotential}${activeSolution.toughnessPotential >= 320 && !activeSolution.canReachToughnessAA ? '（需刚≥150 且刚之深奥解锁 AA 韧）' : ''}`
+                          : undefined
+                      }
+                    >
+                      坚忍度：{activeSolution.toughness}（{activeSolution.toughnessGrade} 韧）
+                      {activeSolution.toughnessTemperNeededSlots.length > 0
+                        ? ` → 洗词条可达 ${activeSolution.toughnessPotential}（需洗：${activeSolution.toughnessTemperNeededSlots.join('、')}）`
+                        : activeSolution.toughnessTemperBonus > 0
+                          ? ` · 洗词条上限 ${activeSolution.toughnessPotential}`
+                          : ''}
+                      {activeSolution.toughnessPotential >= 320 && !activeSolution.canReachToughnessAA && toughness === 'AA'
+                        ? '（需刚≥150 且刚之深奥）'
+                        : ''}
                     </span>
                     {activeSolution.extraAttrPoints === 0 ? (
                       <span className="bs-metric-ok">

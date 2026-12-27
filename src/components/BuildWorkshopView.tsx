@@ -69,6 +69,7 @@ import {
 import type { SolverSolution, SolverStyle } from '../storage/buildSolver';
 import { activeTalismans, changeSoulCore, requiresSoulCore, soulReferenceNote } from '../storage/soulCores';
 import { aggregateBuildEffects } from '../storage/buildEffects';
+import { armorToughnessLabel, estimateGrowth, loadStats } from '../storage/growth';
 import { BuildEffectsDialog } from './BuildEffectsDialog';
 import { EquipmentEffectsDialog } from './EquipmentEffectsDialog';
 import { matchesStyle, useEquipmentStyle } from './useEquipmentStyle';
@@ -775,6 +776,11 @@ export function BuildWorkshopView({
                 Lv.{item.level}
                 {item.plus_value > 0 ? ` (+${item.plus_value})` : ''}
               </span>
+              {item.kind === 'armor' && armorToughnessLabel(item) && (
+                <span className="tag" data-tone="muted">
+                  {armorToughnessLabel(item)}
+                </span>
+              )}
               {unrevealedScroll && (
                 <span className="tag" data-tone="muted">
                   未解锁
@@ -1723,6 +1729,66 @@ export function BuildWorkshopView({
 
             {/* Column 3: Real-Time Build Summary & Staged-Write Integration */}
             <aside className="panel sticky-col">
+              {(() => {
+                const samGrowth = estimateGrowth({
+                  draft: activeDraft,
+                  style: 'samurai',
+                  itemByUid,
+                  scroll: draftResolved.samuraiScroll,
+                  sets: samuraiSets.sets,
+                });
+                const ninGrowth = estimateGrowth({
+                  draft: activeDraft,
+                  style: 'ninja',
+                  itemByUid,
+                  scroll: draftResolved.ninjaScroll,
+                  sets: ninjaSets.sets,
+                });
+                const rows = [
+                  { key: 'samurai', label: '武士', g: samGrowth, load: loadStats(samGrowth.weight, samGrowth.limit, samGrowth.canReachAA) },
+                  { key: 'ninja', label: '忍者', g: ninGrowth, load: loadStats(ninGrowth.weight, ninGrowth.limit, ninGrowth.canReachAA) },
+                ] as const;
+                const toughTone = (grade: string) =>
+                  grade === 'AA' ? 'accent' : grade === 'A' ? 'accent' : grade === 'B' ? 'success' : 'warning';
+                return (
+                  <div className="section-block" style={{ marginTop: 0, paddingBottom: '0.8rem', borderBottom: '1px solid var(--line)', marginBottom: '0.8rem' }}>
+                    <div className="section-head">
+                      <span>敏捷与坚忍度</span>
+                      <span style={{ fontSize: '0.72rem', color: 'var(--muted)' }}>130 B · 260 A · 320 AA</span>
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {rows.map(({ key, label, g, load }) => (
+                        <div
+                          key={key}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            fontSize: '0.78rem',
+                            fontVariantNumeric: 'tabular-nums',
+                          }}
+                        >
+                          <strong style={{ color: 'var(--text-strong)', minWidth: 28 }}>{label}</strong>
+                          <span style={{ color: 'var(--muted)' }}>
+                            {load.ratio != null && load.agility
+                              ? `负重 ${load.ratio.toFixed(1)}% (${load.agility}敏)`
+                              : '负重 —'}
+                          </span>
+                          <span
+                            className="tag"
+                            data-tone={toughTone(g.toughnessGrade)}
+                            style={g.toughnessGrade === 'AA' ? { color: 'var(--rarity-5)', borderColor: 'var(--rarity-5)' } : undefined}
+                            title={`防具基础 ${g.toughnessBase} + 词条/套装 ${g.toughnessBonus}${g.toughness >= 320 && !g.canReachAA ? '（已达 320，需刚≥150 且刚之深奥解锁 AA 韧）' : ''}`}
+                          >
+                            坚忍 {g.toughness} ({g.toughnessGrade})
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
               {renderSetActivationList('sam', '武士激活套装 / 恩宠', samuraiSets)}
               <div style={{ marginTop: '0.9rem', paddingTop: '0.9rem', borderTop: '1px solid var(--line)' }}>
                 {renderSetActivationList('nin', '忍者激活套装 / 恩宠', ninjaSets)}

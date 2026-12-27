@@ -57,6 +57,7 @@ export interface InventoryItem {
   style_hint: StyleKind | null;
   armor_weight: ArmorWeight | null;
   base_weight_tenths?: number;
+  base_toughness?: number;
   armor_remodel?: [number, number];
   level: number;
   plus_value: number;
@@ -855,6 +856,8 @@ export interface StatCapRequest {
   targets?: StatCapTargetSpec[];
   style: 'samurai' | 'ninja';
   agility: 'any' | 'B' | 'A';
+  toughness?: 'any' | 'B' | 'A' | 'AA';
+  allow_toughness_temper?: boolean;
   min_rarity: number;
   location: 'all' | 'backpack';
   locked_only: boolean;
@@ -974,6 +977,11 @@ export interface StatCapBuildResult {
   has_minus_one: boolean;
   agility: string | null;
   weight_ratio: number | null;
+  toughness?: number | null;
+  toughness_grade?: string | null;
+  toughness_potential?: number | null;
+  toughness_potential_grade?: string | null;
+  toughness_met?: boolean | null;
   action_count: number;
   active_sets: StatCapSetActivation[];
   slots: StatCapSlotContribution[];

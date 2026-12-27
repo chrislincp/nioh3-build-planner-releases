@@ -16,7 +16,14 @@ const vite = await createServer({
 try {
   const { createEmptyDraft, defaultAttributes, computeCharacterLevel, computeDraftActiveSets } =
     await vite.ssrLoadModule('/src/storage/builds.ts');
-  const { estimateGrowth, loadStats } = await vite.ssrLoadModule('/src/storage/growth.ts');
+  const {
+    estimateGrowth,
+    loadStats,
+    toughnessGrade,
+    armorTemperableToughnessBonus,
+    armorToughnessLabel,
+    TOUGHNESS_PREFIX,
+  } = await vite.ssrLoadModule('/src/storage/growth.ts');
   const { GrowthPanel } = await vite.ssrLoadModule('/src/components/GrowthPanel.tsx');
   const { aggregateBuildEffects } = await vite.ssrLoadModule('/src/storage/buildEffects.ts');
   const draft = createEmptyDraft();
@@ -94,7 +101,51 @@ try {
   assert.equal(summary.entries.find(e => e.name === arms.effects[0].name).displayValue, 'AAA+');
   itemByUid.delete(42784);
   assert.equal(calc().weight, null);
-  console.log('Growth panel, load thresholds, equipment gates and grade regression passed.');
+
+  // Toughness grade thresholds (Nioh 3 verified: C <130, B 130..259, A 260..319, AA >=320 + Stamina>=150 + Ultimate Stamina)
+  for (const [val, canAA, expected] of [
+    [0, false, 'C'],
+    [127, true, 'C'],
+    [129, true, 'C'],
+    [130, false, 'B'],
+    [132, true, 'B'],
+    [259, true, 'B'],
+    [260, false, 'A'],
+    [319, true, 'A'],
+    [320, false, 'A'],
+    [320, true, 'AA'],
+  ]) {
+    assert.equal(toughnessGrade(val, canAA), expected, `toughnessGrade(${val}, ${canAA})`);
+  }
+
+  // Toughness aggregation (base_toughness from unpacked catalog + 60609 affix + AA gate)
+  itemByUid.set(42784, { ...catalog.items[42784], uid: 42784, effects: [] });
+  const baseT = calc();
+  assert.ok(baseT.toughnessBase > 0, 'unpacked armor catalog should supply positive base_toughness');
+  assert.equal(baseT.toughness, baseT.toughnessBase);
+  assert.equal(armorToughnessLabel(itemByUid.get(42784)), `坚忍 ${catalog.items[42784].base_toughness}`);
+
+  itemByUid.get(42784).effects = [{ ...effect(TOUGHNESS_PREFIX, 120), is_grace: false, is_set_bonus: false }];
+  const boostedNoAA = calc({ scroll: { effects: [], scroll_unlocked: true } });
+  assert.equal(boostedNoAA.toughnessBonus, 120);
+  assert.equal(boostedNoAA.toughness, baseT.toughnessBase + 120);
+  if (boostedNoAA.toughness >= 320) {
+    assert.equal(boostedNoAA.toughnessGrade, 'A', 'without Ultimate Stamina, >=320 stays A');
+    const boostedAA = calc({ scroll: { effects: [effect(17193, 0)], scroll_unlocked: true } });
+    assert.equal(boostedAA.toughnessGrade, 'AA', 'with Stamina>=150 + Ultimate Stamina, >=320 reaches AA');
+  }
+
+  // Temperable armor toughness bonus (+11 legs, +8 other armor; 0 if already has 60609 or no editable slot)
+  const editableSlot = { prefix: 1, raw_value: 10, is_fixed: false, is_grace: false, is_set_bonus: false, is_star: false, meta_b9: 0, meta_b10: 0 };
+  const fixedSlot = { prefix: 2, raw_value: 10, is_fixed: true, is_grace: false, is_set_bonus: false, is_star: false, meta_b9: 0x80, meta_b10: 0 };
+  assert.equal(armorTemperableToughnessBonus({ kind: 'armor', category: '腿甲', effects: [editableSlot] }), 11);
+  assert.equal(armorTemperableToughnessBonus({ kind: 'armor', category: '胸甲', effects: [editableSlot] }), 8);
+  assert.equal(armorTemperableToughnessBonus({ kind: 'armor', category: '胸甲', effects: [fixedSlot] }), 0);
+  assert.equal(
+    armorTemperableToughnessBonus({ kind: 'armor', category: '腿甲', effects: [editableSlot, { ...editableSlot, prefix: TOUGHNESS_PREFIX, raw_value: 11 }] }),
+    0,
+  );
+  console.log('Growth panel, load/toughness thresholds, equipment gates and grade regression passed.');
 } finally {
   await vite.close();
 }

@@ -13,15 +13,32 @@ import {
   type EquipSlotKey,
   type UnmetStatReq,
 } from './builds';
-import { baseWeightCapacity, loadStats } from './growth';
+import {
+  TOUGHNESS_PREFIX,
+  ULTIMATE_STAMINA_PREFIX,
+  armorTemperableToughnessBonus,
+  baseWeightCapacity,
+  itemAffixToughness,
+  loadStats,
+  toughnessGrade,
+  type ToughnessGrade,
+} from './growth';
 
 export type SolverSlotKey = EquipSlotKey | 'scroll';
 export type SolverStyle = 'samurai' | 'ninja';
 export type SolverPriorityMode = 'ethereal' | 'stars';
 export type AgilityTarget = 'any' | 'A' | 'B';
+export type ToughnessTarget = 'any' | 'B' | 'A' | 'AA';
 export type SolverLocation = 'all' | 'backpack';
 export type StatConstraintMode = 'any' | 'fit_current';
 export type SolverEnhancedArtMode = 'any' | 'has' | 'none';
+
+export function minToughnessForTarget(target: ToughnessTarget | undefined): number | null {
+  if (target === 'AA') return 320;
+  if (target === 'A') return 260;
+  if (target === 'B') return 130;
+  return null;
+}
 
 export interface SolverSetTarget {
   setName: string;
@@ -37,6 +54,8 @@ export interface SolverRequest {
   subWeaponAsPendant?: boolean;
   rangedAsPendant?: boolean;
   agility: AgilityTarget;
+  toughness?: ToughnessTarget;
+  allowToughnessTemper?: boolean;
   minRarity: number; // 0 = any, 4 = divine+, 5 = ethereal only
   location: SolverLocation;
   lockedOnly: boolean;
@@ -57,6 +76,8 @@ export interface SolverTemplateConfig {
   targets: SolverSetTarget[];
   allowGraceTemper: boolean;
   agility: AgilityTarget;
+  toughness?: ToughnessTarget;
+  allowToughnessTemper?: boolean;
   minRarity: number;
   location: SolverLocation;
   lockedOnly: boolean;
@@ -94,6 +115,13 @@ export interface SolverSolution {
   weightLimitTenths: number;
   weightRatio: number | null;
   agility: string | null;
+  toughness: number;
+  toughnessGrade: ToughnessGrade;
+  toughnessTemperBonus: number;
+  toughnessPotential: number;
+  toughnessPotentialGrade: ToughnessGrade;
+  toughnessTemperNeededSlots: string[];
+  canReachToughnessAA: boolean;
   etherealCount: number;
   starCount: number;
   preferredStarHits: { name: string; count: number }[];
@@ -107,7 +135,9 @@ export interface SolverSolution {
 
 export type DiagnosisAction =
   | { kind: 'enable_temper'; label: string }
+  | { kind: 'enable_toughness_temper'; label: string }
   | { kind: 'relax_agility'; label: string }
+  | { kind: 'relax_toughness'; label: string }
   | { kind: 'relax_rarity'; label: string }
   | { kind: 'relax_stat'; label: string }
   | { kind: 'relax_location'; label: string }
@@ -234,8 +264,24 @@ interface ScoredCandidate {
   temperTo: string | null; // non-null if this candidate requires tempering its grace into a target grace
   hasMinusOne: boolean;
   weightTenths: number; // 0 for non-weight slots or null
+  toughness: number; // current toughness (base + existing 60609 affixes)
+  toughnessPotential: number; // toughness + temperable armor toughness (+8/+11) when enabled
   score: number;
   pinned: boolean;
+}
+
+function itemToughnessContribution(
+  item: InventoryItem,
+  slot: SolverSlotKey,
+  allowToughnessTemper: boolean,
+): { current: number; potential: number } {
+  if (slot === 'sub_weapon') return { current: 0, potential: 0 };
+  if (slot === 'scroll' && !item.scroll_unlocked) return { current: 0, potential: 0 };
+  const base = item.kind === 'armor' ? (item.base_toughness ?? 0) : 0;
+  const affix = itemAffixToughness(item);
+  const current = base + affix;
+  const temper = allowToughnessTemper ? armorTemperableToughnessBonus(item) : 0;
+  return { current, potential: current + temper };
 }
 
 function isPendantSlot(slot: SolverSlotKey, req: SolverRequest): boolean {
@@ -310,44 +356,85 @@ function pruneBucket(
   list: ScoredCandidate[],
   slot: SolverSlotKey,
   enforceWeight: boolean,
+  enforceToughness: boolean,
   diversityCap: number,
 ): ScoredCandidate[] {
   if (list.length <= 1) return list;
   const dupCap = PAIRED_SLOTS.has(slot) ? Math.max(2, diversityCap) : diversityCap;
+  const weightMatters = enforceWeight && WEIGHT_SLOTS.has(slot);
+  const toughMatters = enforceToughness && slot !== 'sub_weapon' && list.some((c) => c.toughnessPotential > 0);
 
-  if (!enforceWeight || !WEIGHT_SLOTS.has(slot)) {
+  if (!weightMatters && !toughMatters) {
     list.sort((a, b) => b.score - a.score || a.weightTenths - b.weightTenths || a.uid - b.uid);
     return list.slice(0, dupCap);
   }
 
-  // Exact Pareto frontier on (weight ASC, score DESC):
-  // Any item with >= weight AND <= k-th best lighter score in the same (targetIdx, hasMinusOne)
-  // bucket is strictly dominated and can never improve an optimal or diverse top solution.
-  list.sort((a, b) => a.weightTenths - b.weightTenths || b.score - a.score || a.uid - b.uid);
-  const kept: ScoredCandidate[] = [];
-  const k = Math.max(PAIRED_SLOTS.has(slot) ? 2 : 1, Math.min(2, diversityCap));
-  const topScores: number[] = []; // sorted descending, length <= k
+  if (weightMatters && !toughMatters) {
+    // Exact Pareto frontier on (weight ASC, score DESC)
+    list.sort((a, b) => a.weightTenths - b.weightTenths || b.score - a.score || a.uid - b.uid);
+    const kept: ScoredCandidate[] = [];
+    const k = Math.max(PAIRED_SLOTS.has(slot) ? 2 : 1, Math.min(2, diversityCap));
+    const topScores: number[] = [];
 
-  for (const cand of list) {
-    const threshold = topScores.length >= k ? topScores[k - 1] : -Infinity;
-    if (cand.score > threshold) {
-      kept.push(cand);
-      topScores.push(cand.score);
-      topScores.sort((a, b) => b - a);
-      if (topScores.length > k) topScores.length = k;
+    for (const cand of list) {
+      const threshold = topScores.length >= k ? topScores[k - 1] : -Infinity;
+      if (cand.score > threshold) {
+        kept.push(cand);
+        topScores.push(cand.score);
+        topScores.sort((a, b) => b - a);
+        if (topScores.length > k) topScores.length = k;
+      }
     }
+    if (kept.length > 24) {
+      const byScore = [...kept].sort((a, b) => b.score - a.score);
+      const mustKeep = new Set<ScoredCandidate>([...kept.slice(0, 8), ...byScore.slice(0, 8)]);
+      for (let i = 0; i < kept.length && mustKeep.size < 24; i += Math.max(1, Math.floor(kept.length / 16))) {
+        mustKeep.add(kept[i]);
+      }
+      return Array.from(mustKeep).sort((a, b) => b.score - a.score || a.weightTenths - b.weightTenths);
+    }
+    kept.sort((a, b) => b.score - a.score || a.weightTenths - b.weightTenths);
+    return kept;
   }
-  // Cap extreme weight-heavy buckets conservatively while preserving exact Pareto front
+
+  // Exact non-dominated frontier on (toughnessPotential DESC, weight ASC if weightMatters, score DESC)
+  const k = Math.max(PAIRED_SLOTS.has(slot) ? 2 : 1, Math.min(2, diversityCap));
+  list.sort(
+    (a, b) =>
+      b.toughnessPotential - a.toughnessPotential ||
+      (weightMatters ? a.weightTenths - b.weightTenths : 0) ||
+      b.score - a.score ||
+      a.uid - b.uid,
+  );
+  const kept: ScoredCandidate[] = [];
+  for (const cand of list) {
+    let domCount = 0;
+    for (const prev of kept) {
+      if (
+        prev.toughnessPotential >= cand.toughnessPotential &&
+        (!weightMatters || prev.weightTenths <= cand.weightTenths) &&
+        prev.score >= cand.score
+      ) {
+        domCount++;
+        if (domCount >= k) break;
+      }
+    }
+    if (domCount < k) kept.push(cand);
+  }
   if (kept.length > 24) {
-    // Always preserve top-k lightest and top-k highest score, plus evenly spaced Pareto points
     const byScore = [...kept].sort((a, b) => b.score - a.score);
-    const mustKeep = new Set<ScoredCandidate>([...kept.slice(0, 8), ...byScore.slice(0, 8)]);
-    for (let i = 0; i < kept.length && mustKeep.size < 24; i += Math.max(1, Math.floor(kept.length / 16))) {
+    const byLight = [...kept].sort((a, b) => a.weightTenths - b.weightTenths || b.toughnessPotential - a.toughnessPotential);
+    const mustKeep = new Set<ScoredCandidate>([
+      ...kept.slice(0, 8),
+      ...byScore.slice(0, 8),
+      ...(weightMatters ? byLight.slice(0, 8) : []),
+    ]);
+    for (let i = 0; i < kept.length && mustKeep.size < 24; i += Math.max(1, Math.floor(kept.length / 12))) {
       mustKeep.add(kept[i]);
     }
-    return Array.from(mustKeep).sort((a, b) => b.score - a.score || a.weightTenths - b.weightTenths);
+    return Array.from(mustKeep).sort((a, b) => b.score - a.score || b.toughnessPotential - a.toughnessPotential);
   }
-  kept.sort((a, b) => b.score - a.score || a.weightTenths - b.weightTenths);
+  kept.sort((a, b) => b.score - a.score || b.toughnessPotential - a.toughnessPotential);
   return kept;
 }
 
@@ -454,15 +541,25 @@ function evaluateSolution(
     weightTenths = mass == null || weightTenths == null ? null : weightTenths + mass.tenths;
   }
 
-  // Check if active sets or gear give weight capacity bonus (prefix 46078) or Ultimate Stamina (17193)
+  // Check if active sets or gear give weight capacity bonus (prefix 46078), Toughness (60609), or Ultimate Stamina (17193)
   let weightBonusPermille = 0;
   let hasUltimateStamina = false;
-  for (const it of allPieces) {
+  let toughness = 0;
+  const armorTemperCandidates: { label: string; bonus: number }[] = [];
+  for (const { key, label } of SOLVER_SLOTS) {
+    const it = raw.slots[key];
+    if (!it || key === 'sub_weapon') continue;
     if (it.kind === 'scroll' && !it.scroll_unlocked) continue;
+    if (it.kind === 'armor') {
+      toughness += it.base_toughness ?? 0;
+      const tBonus = armorTemperableToughnessBonus(it);
+      if (tBonus > 0) armorTemperCandidates.push({ label, bonus: tBonus });
+    }
     for (const e of it.effects) {
       if (e.is_grace || e.is_set_bonus) continue;
       if (e.prefix === 46078) weightBonusPermille += e.raw_value;
-      if (e.prefix === 17193) hasUltimateStamina = true;
+      if (e.prefix === TOUGHNESS_PREFIX) toughness += e.raw_value;
+      if (e.prefix === ULTIMATE_STAMINA_PREFIX) hasUltimateStamina = true;
     }
   }
   for (const set of activeSets) {
@@ -471,7 +568,8 @@ function evaluateSolution(
     for (const b of set.def.bonuses) {
       if (b.pieces > set.effectivePieces || (b === extra && !set.showEthereal)) continue;
       if (b.prefix === 46078) weightBonusPermille += b.raw_value;
-      if (b.prefix === 17193) hasUltimateStamina = true;
+      if (b.prefix === TOUGHNESS_PREFIX) toughness += b.raw_value;
+      if (b.prefix === ULTIMATE_STAMINA_PREFIX) hasUltimateStamina = true;
     }
   }
   const weightLimitTenths = Math.round(
@@ -479,6 +577,21 @@ function evaluateSolution(
   );
   const canReachAA = req.attributes.stamina >= 150 && hasUltimateStamina;
   const { ratio: weightRatio, agility } = loadStats(weightTenths, weightLimitTenths, canReachAA);
+  const toughnessTemperBonus = armorTemperCandidates.reduce((sum, c) => sum + c.bonus, 0);
+  const toughnessPotential = toughness + toughnessTemperBonus;
+  const curToughnessGrade = toughnessGrade(toughness, canReachAA);
+  const potToughnessGrade = toughnessGrade(toughnessPotential, canReachAA);
+  const reqMinTough = minToughnessForTarget(req.toughness);
+  const toughnessTemperNeededSlots: string[] = [];
+  if (reqMinTough != null && toughness < reqMinTough) {
+    let acc = toughness;
+    const sorted = [...armorTemperCandidates].sort((a, b) => b.bonus - a.bonus);
+    for (const c of sorted) {
+      if (acc >= reqMinTough) break;
+      acc += c.bonus;
+      toughnessTemperNeededSlots.push(`${c.label}(+${c.bonus})`);
+    }
+  }
 
   // Preferred stars & summary counts (exclude pendant slots from preferred star tally)
   const prefSet = new Set(req.preferredStars);
@@ -522,6 +635,13 @@ function evaluateSolution(
     weightLimitTenths,
     weightRatio,
     agility,
+    toughness,
+    toughnessGrade: curToughnessGrade,
+    toughnessTemperBonus,
+    toughnessPotential,
+    toughnessPotentialGrade: potToughnessGrade,
+    toughnessTemperNeededSlots,
+    canReachToughnessAA: canReachAA,
     etherealCount,
     starCount,
     preferredStarHits,
@@ -659,6 +779,20 @@ function runCoreSearch(
       : req.agility === 'B'
         ? Math.floor((baseLimit * 7) / 10)
         : null;
+  const minToughness = minToughnessForTarget(req.toughness);
+  const allowToughnessTemper = req.allowToughnessTemper !== false;
+
+  // Target sets guaranteed active in valid solutions may also grant Toughness (prefix 60609)
+  let guaranteedSetToughness = 0;
+  for (const t of targets) {
+    const def = defByName.get(t.setName);
+    if (!def) continue;
+    const extra = getEtherealBonusCandidate(def);
+    for (const b of def.bonuses) {
+      if (b.pieces > t.targetPieces || (b === extra && !t.requireEthereal)) continue;
+      if (b.prefix === TOUGHNESS_PREFIX) guaranteedSetToughness += b.raw_value;
+    }
+  }
 
   const slotCandidates = new Map<SolverSlotKey, ScoredCandidate[]>();
   let candidateTotal = 0;
@@ -673,6 +807,7 @@ function runCoreSearch(
         const setName = itemActiveSetName(pinned);
         const nativeTargetIdx = setName ? (targetIndexByName.get(setName) ?? -1) : -1;
         const baseScore = scoreItem(pinned, key, req);
+        const tough = itemToughnessContribution(pinned, key, allowToughnessTemper);
         const pinnedOpts: ScoredCandidate[] = [
           {
             item: pinned,
@@ -681,6 +816,8 @@ function runCoreSearch(
             temperTo: null,
             hasMinusOne: itemHasMinusOne(pinned),
             weightTenths: wt ?? 0,
+            toughness: tough.current,
+            toughnessPotential: tough.potential,
             score: baseScore + (nativeTargetIdx >= 0 ? NATIVE_GRACE_BONUS : 0),
             pinned: true,
           },
@@ -696,6 +833,8 @@ function runCoreSearch(
               temperTo: targets[tIdx].setName,
               hasMinusOne: itemHasMinusOne(pinned),
               weightTenths: wt ?? 0,
+              toughness: tough.current,
+              toughnessPotential: tough.potential,
               score: baseScore,
               pinned: true,
             });
@@ -731,6 +870,7 @@ function runCoreSearch(
       const nativeTargetIdx = setName ? (targetIndexByName.get(setName) ?? -1) : -1;
       const hasMinusOne = itemHasMinusOne(it);
       const baseScore = scoreItem(it, key, req);
+      const tough = itemToughnessContribution(it, key, allowToughnessTemper);
       const uid = candidateIdentity(it, key);
       candidateTotal += 1;
 
@@ -741,6 +881,8 @@ function runCoreSearch(
         temperTo: null,
         hasMinusOne,
         weightTenths: wt ?? 0,
+        toughness: tough.current,
+        toughnessPotential: tough.potential,
         score: baseScore + (nativeTargetIdx >= 0 ? NATIVE_GRACE_BONUS : 0),
         pinned: false,
       });
@@ -755,6 +897,8 @@ function runCoreSearch(
             temperTo: targets[tIdx].setName,
             hasMinusOne,
             weightTenths: wt ?? 0,
+            toughness: tough.current,
+            toughnessPotential: tough.potential,
             score: baseScore,
             pinned: false,
           });
@@ -764,7 +908,7 @@ function runCoreSearch(
 
     const merged: ScoredCandidate[] = [];
     for (const bucket of buckets.values()) {
-      merged.push(...pruneBucket(bucket, key, maxWeightTenths != null, diversityCap));
+      merged.push(...pruneBucket(bucket, key, maxWeightTenths != null, minToughness != null, diversityCap));
     }
 
     // Scroll slot, empty slots, or paired slots with <2 unique physical items may leave a slot empty
@@ -778,6 +922,8 @@ function runCoreSearch(
         temperTo: null,
         hasMinusOne: false,
         weightTenths: 0,
+        toughness: 0,
+        toughnessPotential: 0,
         score: -50_000,
         pinned: false,
       });
@@ -790,6 +936,8 @@ function runCoreSearch(
         temperTo: null,
         hasMinusOne: false,
         weightTenths: 0,
+        toughness: 0,
+        toughnessPotential: 0,
         score: -10_000,
         pinned: false,
       });
@@ -838,6 +986,7 @@ function runCoreSearch(
   const availRem: number[][] = Array.from({ length: nSlots + 1 }, () => new Array(kTargets).fill(0));
   const minusOneRem: boolean[] = new Array(nSlots + 1).fill(false);
   const minWeightRem: number[] = new Array(nSlots + 1).fill(0);
+  const maxToughnessRem: number[] = new Array(nSlots + 1).fill(0);
   const maxScoreRem: number[] = new Array(nSlots + 1).fill(0);
 
   for (let i = nSlots - 1; i >= 0; i--) {
@@ -845,11 +994,13 @@ function runCoreSearch(
     const hasT = new Array(kTargets).fill(false);
     let hasM = false;
     let minW = Infinity;
+    let maxTough = 0;
     let maxS = -Infinity;
     for (const c of list) {
       if (c.targetIdx >= 0) hasT[c.targetIdx] = true;
       if (c.hasMinusOne) hasM = true;
       if (c.weightTenths < minW) minW = c.weightTenths;
+      if (c.toughnessPotential > maxTough) maxTough = c.toughnessPotential;
       if (c.score > maxS) maxS = c.score;
     }
     for (let t = 0; t < kTargets; t++) {
@@ -857,6 +1008,7 @@ function runCoreSearch(
     }
     minusOneRem[i] = minusOneRem[i + 1] || hasM;
     minWeightRem[i] = minWeightRem[i + 1] + (Number.isFinite(minW) ? minW : 0);
+    maxToughnessRem[i] = maxToughnessRem[i + 1] + maxTough;
     maxScoreRem[i] = maxScoreRem[i + 1] + (Number.isFinite(maxS) ? maxS : 0);
   }
 
@@ -906,12 +1058,13 @@ function runCoreSearch(
       if (availRem[0][t] < need[t]) return;
     }
     if (maxWeightTenths != null && minWeightRem[0] > maxWeightTenths) return;
+    if (minToughness != null && guaranteedSetToughness + maxToughnessRem[0] < minToughness) return;
 
     const counts = new Array(kTargets).fill(0);
     const chosen: ScoredCandidate[] = new Array(nSlots);
     const usedUids = new Set<number>();
 
-    const dfs = (idx: number, curWeight: number, curScore: number, gotMinusOne: boolean) => {
+    const dfs = (idx: number, curWeight: number, curTough: number, curScore: number, gotMinusOne: boolean) => {
       if (truncated) return;
       if (++nodesVisited > budget) {
         truncated = true;
@@ -920,6 +1073,7 @@ function runCoreSearch(
 
       if (idx === nSlots) {
         if (requireMinusOne && !gotMinusOne) return;
+        if (minToughness != null && curTough + guaranteedSetToughness < minToughness) return;
         for (let t = 0; t < kTargets; t++) {
           if (counts[t] < need[t]) return;
         }
@@ -931,6 +1085,8 @@ function runCoreSearch(
       if (pool.length >= poolLimit && curScore + maxScoreRem[idx] <= worstPoolScore) return;
       // Weight pruning
       if (maxWeightTenths != null && curWeight + minWeightRem[idx] > maxWeightTenths) return;
+      // Toughness pruning
+      if (minToughness != null && curTough + guaranteedSetToughness + maxToughnessRem[idx] < minToughness) return;
       // Minus-one pruning
       if (requireMinusOne && !gotMinusOne && !minusOneRem[idx]) return;
 
@@ -960,13 +1116,15 @@ function runCoreSearch(
         if (mustHitTarget && (tIdx < 0 || counts[tIdx] >= need[tIdx])) continue;
         const nextWeight = curWeight + cand.weightTenths;
         if (maxWeightTenths != null && nextWeight + minWeightRem[idx + 1] > maxWeightTenths) continue;
+        const nextTough = curTough + cand.toughnessPotential;
+        if (minToughness != null && nextTough + guaranteedSetToughness + maxToughnessRem[idx + 1] < minToughness) continue;
         if (pool.length >= poolLimit && curScore + cand.score + maxScoreRem[idx + 1] <= worstPoolScore) continue;
 
         if (tIdx >= 0) counts[tIdx]++;
         if (checkDup && cand.item) usedUids.add(cand.uid);
         chosen[idx] = cand;
 
-        dfs(idx + 1, nextWeight, curScore + cand.score, gotMinusOne || cand.hasMinusOne);
+        dfs(idx + 1, nextWeight, nextTough, curScore + cand.score, gotMinusOne || cand.hasMinusOne);
 
         if (checkDup && cand.item) usedUids.delete(cand.uid);
         if (tIdx >= 0) counts[tIdx]--;
@@ -974,7 +1132,7 @@ function runCoreSearch(
       }
     };
 
-    dfs(0, 0, 0, false);
+    dfs(0, 0, 0, 0, false);
   };
 
   // Pass 1: with -1 (if any target exists and -1 is available)
@@ -1134,6 +1292,31 @@ function diagnoseFailure(
     }
   }
 
+  if (req.toughness && req.toughness !== 'any') {
+    if (req.allowToughnessTemper === false && probe({ allowToughnessTemper: true }).length > 0) {
+      out.push({
+        tone: 'warn',
+        title: `计入「防具洗坚忍度」即可达到 ${req.toughness} 韧`,
+        detail: '当前仅统计防具与词条现有坚忍度；勾选计入锻造铺加工坚忍度（头/胸/手/足 +8，腿甲 +11）后即可找到可行方案。',
+        action: { kind: 'enable_toughness_temper', label: '计入防具洗坚忍度' },
+      });
+    } else {
+      const relaxed = probe({ toughness: 'any' });
+      if (relaxed.length > 0) {
+        const evaluated = relaxed.map((s) => evaluateSolution(s, { ...req, toughness: 'any' }, codexSets));
+        const toughest = evaluated.reduce((best, cur) =>
+          cur.toughnessPotential > best.toughnessPotential ? cur : best,
+        );
+        out.push({
+          tone: 'warn',
+          title: `坚忍度要求过高（当前要求 ${req.toughness} 韧 ≥ ${minToughnessForTarget(req.toughness)}）`,
+          detail: `放宽坚忍度后可配出方案，当前最高坚忍度为 ${toughest.toughness}（洗防具词条可达 ${toughest.toughnessPotential}）。可尝试放宽坚忍度或提高「刚」加点穿更重防具。`,
+          action: { kind: 'relax_toughness', label: '放宽至不限坚忍度' },
+        });
+      }
+    }
+  }
+
   if (req.statMode === 'fit_current') {
     if (probe({ statMode: 'any' }).length > 0) {
       out.push({
@@ -1264,6 +1447,8 @@ export const DEFAULT_SOLVER_CONFIG: SolverTemplateConfig = {
   targets: [],
   allowGraceTemper: true,
   agility: 'B',
+  toughness: 'any',
+  allowToughnessTemper: true,
   minRarity: 4,
   location: 'all',
   lockedOnly: false,
@@ -1298,6 +1483,12 @@ export function normalizeSolverTemplateConfig(raw: unknown): SolverTemplateConfi
   const agility: AgilityTarget = obj.agility === 'A' || obj.agility === 'B' || obj.agility === 'any'
     ? obj.agility
     : DEFAULT_SOLVER_CONFIG.agility;
+  const toughness: ToughnessTarget =
+    obj.toughness === 'B' || obj.toughness === 'A' || obj.toughness === 'AA' || obj.toughness === 'any'
+      ? obj.toughness
+      : 'any';
+  const allowToughnessTemper =
+    typeof obj.allowToughnessTemper === 'boolean' ? obj.allowToughnessTemper : true;
   const minRarity = obj.minRarity === 0 || obj.minRarity === 4 || obj.minRarity === 5
     ? obj.minRarity
     : DEFAULT_SOLVER_CONFIG.minRarity;
@@ -1325,6 +1516,8 @@ export function normalizeSolverTemplateConfig(raw: unknown): SolverTemplateConfi
     targets,
     allowGraceTemper: typeof obj.allowGraceTemper === 'boolean' ? obj.allowGraceTemper : true,
     agility,
+    toughness,
+    allowToughnessTemper,
     minRarity,
     location,
     lockedOnly: Boolean(obj.lockedOnly),
@@ -1405,6 +1598,7 @@ export function describeSolverConfig(config: SolverTemplateConfig): string {
   }
   parts.push(config.allowGraceTemper ? '可洗恩宠' : '仅现成');
   if (config.agility !== 'any') parts.push(`${config.agility}敏`);
+  if (config.toughness && config.toughness !== 'any') parts.push(`${config.toughness}韧`);
   if (config.minRarity === 5) parts.push('仅神宝');
   else if (config.minRarity === 4) parts.push('神器+');
   if (config.preferredStars.length > 0) parts.push(`★偏好${config.preferredStars.length}条`);

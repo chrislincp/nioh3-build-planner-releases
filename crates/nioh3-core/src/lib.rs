@@ -340,6 +340,21 @@ mod tests {
         let sum = |ids: [u16; 5]| ids.iter().map(|id| cat.items[id].base_weight_tenths.unwrap()).sum::<u16>();
         assert_eq!(sum([28134, 18951, 42784, 5697, 31292]), 353);
         assert_eq!(sum([17223, 34760, 55109, 64249, 47260]), 52);
+
+        // Live-verified Divine/Ethereal (+0x160 linked row) armor weights & toughness:
+        // 板甲头(5883), 邪马台国胸(4069), 美浓宿老臂(33293), 板甲腰(33692), 万雷腿(7000)
+        let live_ids = [5883u16, 4069, 33293, 33692, 7000];
+        let divine_wts: Vec<u16> = live_ids
+            .iter()
+            .map(|id| cat.items[id].effective_weight_tenths(5).unwrap())
+            .collect();
+        let divine_tough: Vec<u16> = live_ids
+            .iter()
+            .map(|id| cat.items[id].effective_toughness(5).unwrap())
+            .collect();
+        assert_eq!(divine_wts, vec![55, 102, 48, 83, 34]);
+        assert_eq!(divine_tough, vec![54, 100, 50, 81, 31]);
+        assert_eq!(divine_tough.iter().sum::<u16>(), 316);
     }
 
     #[test]

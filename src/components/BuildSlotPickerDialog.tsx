@@ -26,6 +26,7 @@ import {
   type WeaponMark,
 } from './WeaponMark';
 import { ItemSummary } from './ItemSummary';
+import { armorToughnessLabel } from '../storage/growth';
 import { MultiSelectCombobox, Select } from './Select';
 import type { CodexPayload, InventoryItem, ItemLocation } from '../types';
 
@@ -446,6 +447,11 @@ export function BuildSlotPickerDialog({
                                 Lv.{it.level}
                                 {it.plus_value > 0 ? ` (+${it.plus_value})` : ''}
                               </span>
+                              {it.kind === 'armor' && armorToughnessLabel(it) && (
+                                <span className="tag" data-tone="muted">
+                                  {armorToughnessLabel(it)}
+                                </span>
+                              )}
                               {it.location === 'storehouse' && (
                                 <span className="tag" data-tone="muted">
                                   仓库

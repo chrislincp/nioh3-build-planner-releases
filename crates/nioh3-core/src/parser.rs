@@ -110,6 +110,9 @@ pub struct InventoryItem {
     pub armor_weight: Option<ArmorWeight>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_weight_tenths: Option<u16>,
+    /// Base armor toughness from `archive_03[282] +0x0FC`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_toughness: Option<u16>,
     /// Candidate armor remodel selectors, not an absolute weight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub armor_remodel: Option<[u8; 2]>,
@@ -1259,7 +1262,14 @@ fn parse_record(
         kind,
         style_hint,
         armor_weight,
-        base_weight_tenths: catalog.items.get(&item_id).and_then(|item| item.base_weight_tenths),
+        base_weight_tenths: catalog
+            .items
+            .get(&item_id)
+            .and_then(|item| item.effective_weight_tenths(rarity)),
+        base_toughness: catalog
+            .items
+            .get(&item_id)
+            .and_then(|item| item.effective_toughness(rarity)),
         armor_remodel: (kind == ItemKind::Armor).then(|| [plain[off + 0x31], plain[off + 0x32]]),
         level,
         plus_value,

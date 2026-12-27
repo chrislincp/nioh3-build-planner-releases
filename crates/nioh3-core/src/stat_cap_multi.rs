@@ -595,6 +595,9 @@ struct MultiTheoryOpt {
     vals: [i32; 3],
     tags: [&'static str; 3],
     weight_tenths: u32,
+    toughness: u32,
+    toughness_temper_bonus: u32,
+    eff_toughness: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -607,8 +610,10 @@ fn solve_multi_theoretical(
     catalog: &GameCatalog,
     temper_rules: &TemperRules,
     scroll_rules: &ScrollRules,
+    stamina: u32,
     weight_limit: u32,
     max_weight: u32,
+    min_toughness: u32,
 ) -> (StatCapBuildResult, [i32; 3]) {
     let k = targets.len();
     let scales: [i32; 3] = std::array::from_fn(|i| targets.get(i).map(|t| t.scale).unwrap_or(100));
@@ -622,14 +627,20 @@ fn solve_multi_theoretical(
         .map(|(i, s)| (s.def.name.as_str(), i))
         .collect();
 
+    let use_wt = max_weight < u32::MAX;
+    let use_tough = min_toughness > 0;
+
     let mut slot_opts: [Vec<MultiTheoryOpt>; 11] = std::array::from_fn(|_| Vec::new());
 
-    let insert_opt = |vec: &mut Vec<MultiTheoryOpt>, opt: MultiTheoryOpt| {
+    let insert_opt = |vec: &mut Vec<MultiTheoryOpt>, opt: MultiTheoryOpt, is_armor: bool| {
+        let track_wt = is_armor && (use_wt || !use_tough);
+        let track_tough = is_armor && use_tough;
         let dom = vec.iter().any(|e| {
             e.set_idx == opt.set_idx
                 && e.is_grace_capable == opt.is_grace_capable
                 && (0..k).all(|i| e.vals[i] >= opt.vals[i])
-                && e.weight_tenths <= opt.weight_tenths
+                && (!track_wt || e.weight_tenths <= opt.weight_tenths)
+                && (!track_tough || e.eff_toughness >= opt.eff_toughness)
         });
         if dom {
             return;
@@ -638,7 +649,8 @@ fn solve_multi_theoretical(
             !(e.set_idx == opt.set_idx
                 && e.is_grace_capable == opt.is_grace_capable
                 && (0..k).all(|i| opt.vals[i] >= e.vals[i])
-                && opt.weight_tenths <= e.weight_tenths)
+                && (!track_wt || opt.weight_tenths <= e.weight_tenths)
+                && (!track_tough || opt.eff_toughness >= e.eff_toughness))
         });
         vec.push(opt);
     };
@@ -682,10 +694,18 @@ fn solve_multi_theoretical(
         if !is_grace_capable && set_idx.is_none() && !any_v {
             continue;
         }
-        let wt = if (HEAD_SLOT..=FEET_SLOT).contains(&base_slot) {
-            u32::from(def.base_weight_tenths.unwrap_or(0))
+        let is_armor = (HEAD_SLOT..=FEET_SLOT).contains(&base_slot);
+        let wt = if is_armor {
+            u32::from(def.effective_weight_tenths(THEORETICAL_RARITY).unwrap_or(0))
         } else {
             0
+        };
+        let (toughness, toughness_temper_bonus) =
+            item_def_toughness_values(def, item_rule, base_slot, temper_rules);
+        let eff_toughness = if req.allow_toughness_temper {
+            toughness + toughness_temper_bonus
+        } else {
+            toughness
         };
 
         // Maximal compatible non-zero subsets
@@ -728,7 +748,11 @@ fn solve_multi_theoretical(
                             vals,
                             tags,
                             weight_tenths: 0,
+                            toughness,
+                            toughness_temper_bonus: 0,
+                            eff_toughness: toughness,
                         },
+                        false,
                     );
                 }
             }
@@ -742,7 +766,11 @@ fn solve_multi_theoretical(
                     vals: [0; 3],
                     tags: ["仅凑套装", "无", "无"],
                     weight_tenths: 0,
+                    toughness: 0,
+                    toughness_temper_bonus: 0,
+                    eff_toughness: 0,
                 },
+                false,
             );
         } else if base_slot == ACC1_SLOT {
             for &(vals, tags) in &variants {
@@ -754,11 +782,14 @@ fn solve_multi_theoretical(
                     vals,
                     tags,
                     weight_tenths: 0,
+                    toughness,
+                    toughness_temper_bonus: 0,
+                    eff_toughness: toughness,
                 };
                 if is_grace_capable {
-                    insert_opt(&mut slot_opts[ACC1_SLOT], opt.clone());
+                    insert_opt(&mut slot_opts[ACC1_SLOT], opt.clone(), false);
                 }
-                insert_opt(&mut slot_opts[ACC2_SLOT], opt);
+                insert_opt(&mut slot_opts[ACC2_SLOT], opt, false);
             }
         } else {
             for &(vals, tags) in &variants {
@@ -772,7 +803,11 @@ fn solve_multi_theoretical(
                         vals,
                         tags,
                         weight_tenths: wt,
+                        toughness,
+                        toughness_temper_bonus,
+                        eff_toughness,
                     },
+                    is_armor,
                 );
             }
         }
@@ -813,6 +848,9 @@ fn solve_multi_theoretical(
                 vals,
                 tags,
                 weight_tenths: 0,
+                toughness: 0,
+                toughness_temper_bonus: 0,
+                eff_toughness: 0,
             });
         }
     }
@@ -827,12 +865,53 @@ fn solve_multi_theoretical(
                 vals: [0; 3],
                 tags: ["无"; 3],
                 weight_tenths: 0,
+                toughness: 0,
+                toughness_temper_bonus: 0,
+                eff_toughness: 0,
             });
+        }
+        if use_wt && use_tough && (HEAD_SLOT..=FEET_SLOT).contains(&s) {
+            let mut by_key: HashMap<(Option<usize>, bool), Vec<MultiTheoryOpt>> = HashMap::new();
+            for o in slot_opts[s].drain(..) {
+                by_key.entry((o.set_idx, o.is_grace_capable)).or_default().push(o);
+            }
+            for (_, mut grp) in by_key {
+                if grp.len() > 6 {
+                    grp.sort_by(|a, b| {
+                        let sa = multi_norm_sum(&a.vals, &caps, &scales, k);
+                        let sb = multi_norm_sum(&b.vals, &caps, &scales, k);
+                        sb.cmp(&sa)
+                            .then_with(|| b.eff_toughness.cmp(&a.eff_toughness))
+                            .then_with(|| a.weight_tenths.cmp(&b.weight_tenths))
+                    });
+                    let n = grp.len();
+                    let mut picked = Vec::with_capacity(6);
+                    for idx in 0..6 {
+                        let pick = (idx * (n - 1)) / 5;
+                        if !picked.contains(&pick) {
+                            picked.push(pick);
+                        }
+                    }
+                    for pick in picked {
+                        slot_opts[s].push(grp[pick].clone());
+                    }
+                } else {
+                    slot_opts[s].extend(grp);
+                }
+            }
         }
         slot_opts[s].sort_by(|a, b| {
             let sa = multi_norm_sum(&a.vals, &caps, &scales, k);
             let sb = multi_norm_sum(&b.vals, &caps, &scales, k);
-            sb.cmp(&sa).then_with(|| a.weight_tenths.cmp(&b.weight_tenths))
+            sb.cmp(&sa)
+                .then_with(|| {
+                    if use_tough {
+                        b.eff_toughness.cmp(&a.eff_toughness)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| a.weight_tenths.cmp(&b.weight_tenths))
         });
     }
 
@@ -937,6 +1016,7 @@ fn solve_multi_theoretical(
 
     let mut suffix_vals = [[0i32; 3]; 12];
     let mut suffix_wt = [0u32; 12];
+    let mut suffix_tough = [0u32; 12];
     for s in (0..11).rev() {
         for t in 0..k {
             suffix_vals[s][t] =
@@ -944,6 +1024,8 @@ fn solve_multi_theoretical(
         }
         suffix_wt[s] =
             suffix_wt[s + 1] + slot_opts[s].iter().map(|o| o.weight_tenths).min().unwrap_or(0);
+        suffix_tough[s] =
+            suffix_tough[s + 1] + slot_opts[s].iter().map(|o| o.eff_toughness).max().unwrap_or(0);
     }
 
     let has_minus_one = true;
@@ -989,8 +1071,10 @@ fn solve_multi_theoretical(
         sc_pairs: &'a [(TheorySc, TheorySc, [i32; 3])],
         suffix_vals: [[i32; 3]; 12],
         suffix_wt: [u32; 12],
+        suffix_tough: [u32; 12],
         max_sc: [i32; 3],
         max_weight: u32,
+        min_toughness: u32,
         req_build: [Option<i32>; 3],
         caps: [Option<i32>; 3],
         scales: [i32; 3],
@@ -1006,12 +1090,15 @@ fn solve_multi_theoretical(
     }
 
     impl<'a> MultiPlanSolver<'a> {
-        fn dfs(&mut self, slot: usize, cur_vals: [i32; 3], wt: u32) {
+        fn dfs(&mut self, slot: usize, cur_vals: [i32; 3], wt: u32, tough: u32) {
             self.nodes += 1;
             if self.nodes > 20_000 {
                 return;
             }
             if wt.saturating_add(self.suffix_wt[slot]) > self.max_weight {
+                return;
+            }
+            if tough.saturating_add(self.suffix_tough[slot]) < self.min_toughness {
                 return;
             }
             let ub_vals: [i32; 3] = std::array::from_fn(|t| {
@@ -1034,6 +1121,9 @@ fn solve_multi_theoretical(
                 return;
             }
             if slot == 11 {
+                if tough < self.min_toughness {
+                    return;
+                }
                 if self.sc_pairs.is_empty() {
                     let tot: [i32; 3] = std::array::from_fn(|t| self.plan_vals[t] + cur_vals[t]);
                     let sc = multi_score(&tot, &self.req_build, &self.caps, &self.scales, self.k, 0);
@@ -1075,6 +1165,10 @@ fn solve_multi_theoretical(
                 if next_w + self.suffix_wt[slot + 1] > self.max_weight {
                     continue;
                 }
+                let next_t = tough + opt.eff_toughness;
+                if next_t + self.suffix_tough[slot + 1] < self.min_toughness {
+                    continue;
+                }
                 let next_v: [i32; 3] = std::array::from_fn(|t| cur_vals[t] + opt.vals[t]);
                 if let Some(fixed_si) = opt.set_idx {
                     if let Some(pi) = self.plan.iter().position(|&(s, _)| s == fixed_si) {
@@ -1082,17 +1176,17 @@ fn solve_multi_theoretical(
                             self.counts[pi] += 1;
                             self.cur_idx[slot] = oi;
                             self.cur_set[slot] = Some(fixed_si);
-                            self.dfs(slot + 1, next_v, next_w);
+                            self.dfs(slot + 1, next_v, next_w, next_t);
                             self.counts[pi] -= 1;
                         } else if !must_fill {
                             self.cur_idx[slot] = oi;
                             self.cur_set[slot] = Some(fixed_si);
-                            self.dfs(slot + 1, next_v, next_w);
+                            self.dfs(slot + 1, next_v, next_w, next_t);
                         }
                     } else if !must_fill {
                         self.cur_idx[slot] = oi;
                         self.cur_set[slot] = Some(fixed_si);
-                        self.dfs(slot + 1, next_v, next_w);
+                        self.dfs(slot + 1, next_v, next_w, next_t);
                     }
                 } else if opt.is_grace_capable {
                     let mut tried_grace = false;
@@ -1103,69 +1197,85 @@ fn solve_multi_theoretical(
                             self.counts[pi] += 1;
                             self.cur_idx[slot] = oi;
                             self.cur_set[slot] = Some(si);
-                            self.dfs(slot + 1, next_v, next_w);
+                            self.dfs(slot + 1, next_v, next_w, next_t);
                             self.counts[pi] -= 1;
                         }
                     }
                     if !must_fill && !tried_grace {
                         self.cur_idx[slot] = oi;
                         self.cur_set[slot] = None;
-                        self.dfs(slot + 1, next_v, next_w);
+                        self.dfs(slot + 1, next_v, next_w, next_t);
                     }
                 } else if !must_fill {
                     self.cur_idx[slot] = oi;
                     self.cur_set[slot] = None;
-                    self.dfs(slot + 1, next_v, next_w);
+                    self.dfs(slot + 1, next_v, next_w, next_t);
                 }
             }
         }
     }
 
-    let mut global_best: Option<(usize, i64, i64, i64)> = None;
-    let mut global_choice: Option<([usize; 11], [Option<usize>; 11], Option<usize>, u32)> = None;
-    for (plan, plan_vals) in plans.into_iter().take(450) {
-        let ub_vals: [i32; 3] =
-            std::array::from_fn(|t| plan_vals[t] + suffix_vals[0][t] + max_sc[t]);
-        let ub_sc = multi_score(&ub_vals, req_build, &caps, &scales, k, 0);
-        if global_best.is_some_and(|b| ub_sc <= b) {
-            continue;
+    let run_plans = |req_tough: u32| -> Option<([usize; 11], [Option<usize>; 11], Option<usize>, u32)> {
+        let mut global_best: Option<(usize, i64, i64, i64)> = None;
+        let mut global_choice: Option<([usize; 11], [Option<usize>; 11], Option<usize>, u32)> = None;
+        for (plan, plan_vals) in plans.iter().take(450) {
+            let ub_vals: [i32; 3] =
+                std::array::from_fn(|t| plan_vals[t] + suffix_vals[0][t] + max_sc[t]);
+            let ub_sc = multi_score(&ub_vals, req_build, &caps, &scales, k, 0);
+            if global_best.is_some_and(|b| ub_sc <= b) {
+                continue;
+            }
+            let mut solver = MultiPlanSolver {
+                slot_opts: &slot_opts,
+                multi_sets,
+                sc_pairs: &sc_pairs,
+                suffix_vals,
+                suffix_wt,
+                suffix_tough,
+                max_sc,
+                max_weight,
+                min_toughness: req_tough,
+                req_build: *req_build,
+                caps,
+                scales,
+                k,
+                counts: vec![0; plan.len()],
+                plan: plan.clone(),
+                plan_vals: *plan_vals,
+                best_score: global_best,
+                best_choice: None,
+                cur_idx: [0; 11],
+                cur_set: [None; 11],
+                nodes: 0,
+            };
+            solver.dfs(0, [0; 3], 0, 0);
+            if let Some(ch) = solver.best_choice {
+                global_best = solver.best_score;
+                global_choice = Some(ch);
+            }
         }
-        let mut solver = MultiPlanSolver {
-            slot_opts: &slot_opts,
-            multi_sets,
-            sc_pairs: &sc_pairs,
-            suffix_vals,
-            suffix_wt,
-            max_sc,
-            max_weight,
-            req_build: *req_build,
-            caps,
-            scales,
-            k,
-            counts: vec![0; plan.len()],
-            plan,
-            plan_vals,
-            best_score: global_best,
-            best_choice: None,
-            cur_idx: [0; 11],
-            cur_set: [None; 11],
-            nodes: 0,
-        };
-        solver.dfs(0, [0; 3], 0);
-        if let Some(ch) = solver.best_choice {
-            global_best = solver.best_score;
-            global_choice = Some(ch);
+        global_choice
+    };
+
+    let global_choice = run_plans(min_toughness).or_else(|| {
+        if min_toughness > 0 {
+            run_plans(0)
+        } else {
+            None
         }
-    }
+    });
 
     let (chosen_idx, chosen_set, chosen_sc_idx, total_wt) =
         global_choice.unwrap_or(([0; 11], [None; 11], sc_pairs.first().map(|_| 0), 0));
 
     let mut set_counts: HashMap<usize, usize> = HashMap::new();
+    let mut chosen_set_names: Vec<Option<&str>> = Vec::with_capacity(11);
     let mut slots_out = Vec::with_capacity(13);
     let mut from_gear = 0i32;
     let mut from_scroll = 0i32;
     let mut build_vals = [0i32; 3];
+    let mut gear_tough = 0u32;
+    let mut gear_tough_temper = 0u32;
 
     for s in 0..11 {
         let opt = &slot_opts[s][chosen_idx[s]];
@@ -1173,6 +1283,9 @@ fn solve_multi_theoretical(
         if let Some(si) = assigned_si {
             *set_counts.entry(si).or_default() += 1;
         }
+        chosen_set_names.push(assigned_si.map(|si| multi_sets[si].def.name.as_str()));
+        gear_tough += opt.toughness;
+        gear_tough_temper += opt.toughness_temper_bonus;
         let set_name = assigned_si.map(|si| multi_sets[si].def.name.clone());
         let item_name = if s == ACC1_SLOT {
             format!("{}（带组合-1）", opt.item_name)
@@ -1314,6 +1427,18 @@ fn solve_multi_theoretical(
 
     let total_raw = from_sets + from_gear + from_scroll + from_sc;
     let (agility, weight_ratio) = agility_from_weight(total_wt, weight_limit);
+    let set_tough = compute_set_toughness_bonus(&chosen_set_names, has_minus_one, catalog);
+    let total_tough = gear_tough + set_tough;
+    let total_tough_pot = total_tough + gear_tough_temper;
+    let can_reach_aa = stamina >= 150 || req.toughness == "AA";
+    let t_grade = toughness_grade(total_tough, can_reach_aa);
+    let t_pot_grade = toughness_grade(total_tough_pot, can_reach_aa);
+    let eff_total_tough = if req.allow_toughness_temper {
+        total_tough_pot
+    } else {
+        total_tough
+    };
+    let toughness_met = (min_toughness > 0).then_some(eff_total_tough >= min_toughness);
     let res = StatCapBuildResult {
         total_raw,
         total_formatted: format_zero_or_raw(&targets[0].fmt, total_raw),
@@ -1336,6 +1461,11 @@ fn solve_multi_theoretical(
         has_minus_one,
         agility,
         weight_ratio,
+        toughness: Some(total_tough),
+        toughness_grade: Some(t_grade),
+        toughness_potential: Some(total_tough_pot),
+        toughness_potential_grade: Some(t_pot_grade),
+        toughness_met,
         action_count: 0,
         active_sets,
         slots: slots_out,
@@ -1363,6 +1493,9 @@ struct MultiInvCand<'a> {
     tags: [&'static str; 3],
     temper_hint: Option<String>,
     weight_tenths: u32,
+    toughness: u32,
+    toughness_temper_bonus: u32,
+    eff_toughness: u32,
 }
 
 impl<'a> MultiInvCand<'a> {
@@ -1387,8 +1520,10 @@ fn solve_multi_inventory<'a>(
     catalog: &GameCatalog,
     temper_rules: &TemperRules,
     scroll_rules: &ScrollRules,
+    stamina: u32,
     weight_limit: u32,
     max_weight: u32,
+    min_toughness: u32,
 ) -> (StatCapBuildResult, [i32; 3]) {
     let k = targets.len();
     let scales: [i32; 3] = std::array::from_fn(|i| targets.get(i).map(|t| t.scale).unwrap_or(100));
@@ -1474,8 +1609,10 @@ fn solve_multi_inventory<'a>(
             })
             .count();
 
-        let mut modes: Vec<([i32; 3], [&'static str; 3], Option<String>)> =
-            vec![(cur_vals, cur_tags, None)];
+        let mut modes: Vec<([i32; 3], [&'static str; 3], Option<String>, usize)> =
+            vec![(cur_vals, cur_tags, None, 0)];
+
+        let any_target_is_toughness = targets.iter().any(|t| t.prefixes.contains(&TOUGHNESS_PREFIX));
 
         if allow_temper {
             let mut gain_v = [0i32; 3];
@@ -1513,10 +1650,14 @@ fn solve_multi_inventory<'a>(
                 let mut fvals = cur_vals;
                 let mut ftags = cur_tags;
                 let mut parts = Vec::new();
+                let mut non_tough_bits = 0usize;
                 for ti in 0..k {
                     if (mask & (1 << ti)) != 0 {
                         fvals[ti] = gain_v[ti];
                         ftags[ti] = gain_t[ti];
+                        if !targets[ti].prefixes.contains(&TOUGHNESS_PREFIX) {
+                            non_tough_bits += 1;
+                        }
                         parts.push(format!(
                             "{} {}",
                             targets[ti].name,
@@ -1542,7 +1683,7 @@ fn solve_multi_inventory<'a>(
                     .iter()
                     .any(|m| (0..k).all(|t| m.0[t] >= fvals[t]) && m.2.is_none())
                 {
-                    modes.push((fvals, ftags, hint));
+                    modes.push((fvals, ftags, hint, non_tough_bits));
                 }
             }
         }
@@ -1553,7 +1694,12 @@ fn solve_multi_inventory<'a>(
         let weight_tenths = if (HEAD_SLOT..=FEET_SLOT).contains(&base_slot) {
             u32::from(
                 item.base_weight_tenths
-                    .or_else(|| catalog.items.get(&item.item_id).and_then(|d| d.base_weight_tenths))
+                    .or_else(|| {
+                        catalog
+                            .items
+                            .get(&item.item_id)
+                            .and_then(|d| d.effective_weight_tenths(item.rarity))
+                    })
                     .unwrap_or(0),
             )
         } else {
@@ -1579,6 +1725,8 @@ fn solve_multi_inventory<'a>(
             }
         };
 
+        let _ = any_target_is_toughness;
+
         if base_slot == 0 {
             let pin0 = pinned_uid_for_slot(0);
             let pin1 = pinned_uid_for_slot(SUB_WEAPON_SLOT);
@@ -1594,7 +1742,8 @@ fn solve_multi_inventory<'a>(
                 }
             };
             if allowed_main {
-                for (fv, ft, hint) in &modes {
+                let (t_base, _) = item_toughness_values(item, 0, catalog, 0);
+                for (fv, ft, hint, _) in &modes {
                     push_variants(
                         MultiInvCand {
                             item,
@@ -1607,6 +1756,9 @@ fn solve_multi_inventory<'a>(
                             tags: *ft,
                             temper_hint: hint.clone(),
                             weight_tenths: 0,
+                            toughness: t_base,
+                            toughness_temper_bonus: 0,
+                            eff_toughness: t_base,
                         },
                         &mut slot_cands[0],
                     );
@@ -1629,6 +1781,9 @@ fn solve_multi_inventory<'a>(
                         tags: ["仅凑套装", "无", "无"],
                         temper_hint: None,
                         weight_tenths: 0,
+                        toughness: 0,
+                        toughness_temper_bonus: 0,
+                        eff_toughness: 0,
                     },
                     &mut slot_cands[SUB_WEAPON_SLOT],
                 );
@@ -1636,7 +1791,8 @@ fn solve_multi_inventory<'a>(
         } else if base_slot == ACC1_SLOT {
             let pin_a1 = pinned_uid_for_slot(ACC1_SLOT);
             let pin_a2 = pinned_uid_for_slot(ACC2_SLOT);
-            for (fv, ft, hint) in &modes {
+            let (t_base, _) = item_toughness_values(item, ACC1_SLOT, catalog, 0);
+            for (fv, ft, hint, _) in &modes {
                 let c = MultiInvCand {
                     item,
                     uid_key,
@@ -1648,6 +1804,9 @@ fn solve_multi_inventory<'a>(
                     tags: *ft,
                     temper_hint: hint.clone(),
                     weight_tenths: 0,
+                    toughness: t_base,
+                    toughness_temper_bonus: 0,
+                    eff_toughness: t_base,
                 };
                 if pin_a1.map_or(pin_a2 != Some(item.uid), |p| item.uid == p) {
                     slot_cands[ACC1_SLOT].push(c.clone());
@@ -1658,7 +1817,8 @@ fn solve_multi_inventory<'a>(
             }
         } else if base_slot == SCROLL_SLOT {
             if pinned_scroll.map_or(true, |ps| item_scroll_key.as_deref() == Some(ps)) {
-                for (fv, ft, hint) in &modes {
+                let (t_base, _) = item_toughness_values(item, SCROLL_SLOT, catalog, 0);
+                for (fv, ft, hint, _) in &modes {
                     push_variants(
                         MultiInvCand {
                             item,
@@ -1671,13 +1831,22 @@ fn solve_multi_inventory<'a>(
                             tags: *ft,
                             temper_hint: hint.clone(),
                             weight_tenths: 0,
+                            toughness: t_base,
+                            toughness_temper_bonus: 0,
+                            eff_toughness: t_base,
                         },
                         &mut slot_cands[SCROLL_SLOT],
                     );
                 }
             }
         } else if pinned_uid_for_slot(base_slot).map_or(true, |p| item.uid == p) {
-            for (fv, ft, hint) in &modes {
+            for (fv, ft, hint, used_slots) in &modes {
+                let (t_base, t_temper) = item_toughness_values(item, base_slot, catalog, *used_slots);
+                let eff_t = if allow_temper && req.allow_toughness_temper {
+                    t_base + t_temper
+                } else {
+                    t_base
+                };
                 push_variants(
                     MultiInvCand {
                         item,
@@ -1690,6 +1859,9 @@ fn solve_multi_inventory<'a>(
                         tags: *ft,
                         temper_hint: hint.clone(),
                         weight_tenths,
+                        toughness: t_base,
+                        toughness_temper_bonus: t_temper,
+                        eff_toughness: eff_t,
                     },
                     &mut slot_cands[base_slot],
                 );
@@ -1701,6 +1873,7 @@ fn solve_multi_inventory<'a>(
     for s in 0..11 {
         let need_pair = matches!(s, 0 | SUB_WEAPON_SLOT | ACC1_SLOT | ACC2_SLOT);
         let armor_wt = (HEAD_SLOT..=FEET_SLOT).contains(&s) && max_weight < u32::MAX;
+        let armor_tough = (HEAD_SLOT..=FEET_SLOT).contains(&s) && min_toughness > 0;
         let mut groups: HashMap<(Option<usize>, bool), Vec<MultiInvCand<'_>>> = HashMap::new();
         for c in slot_cands[s].drain(..) {
             groups
@@ -1714,9 +1887,22 @@ fn solve_multi_inventory<'a>(
                 multi_norm_sum(&b.fin_vals, &caps, &scales, k)
                     .cmp(&multi_norm_sum(&a.fin_vals, &caps, &scales, k))
                     .then_with(|| a.action_cost().cmp(&b.action_cost()))
+                    .then_with(|| {
+                        if armor_tough {
+                            b.eff_toughness.cmp(&a.eff_toughness)
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
                     .then_with(|| a.weight_tenths.cmp(&b.weight_tenths))
             });
-            let cap = if need_pair { 4 } else { 3 };
+            let cap = if armor_wt && armor_tough {
+                5
+            } else if need_pair {
+                4
+            } else {
+                3
+            };
             let mut kept: Vec<MultiInvCand<'_>> = Vec::new();
             for c in list {
                 let dom_cnt = kept
@@ -1724,6 +1910,7 @@ fn solve_multi_inventory<'a>(
                     .filter(|kp| {
                         (0..k).all(|t| kp.fin_vals[t] >= c.fin_vals[t])
                             && (!armor_wt || kp.weight_tenths <= c.weight_tenths)
+                            && (!armor_tough || kp.eff_toughness >= c.eff_toughness)
                             && (kp.uid_key != c.uid_key || !need_pair)
                     })
                     .count();
@@ -1743,6 +1930,13 @@ fn solve_multi_inventory<'a>(
                 .cmp(&multi_norm_sum(&a.fin_vals, &caps, &scales, k))
                 .then_with(|| b.effective_set().is_some().cmp(&a.effective_set().is_some()))
                 .then_with(|| b.has_minus_one.cmp(&a.has_minus_one))
+                .then_with(|| {
+                    if armor_tough {
+                        b.eff_toughness.cmp(&a.eff_toughness)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
                 .then_with(|| a.action_cost().cmp(&b.action_cost()))
         });
         slot_cands[s] = pruned;
@@ -1922,6 +2116,7 @@ fn solve_multi_inventory<'a>(
 
     let mut suffix_vals = [[0i32; 3]; 12];
     let mut suffix_wt = [0u32; 12];
+    let mut suffix_tough = [0u32; 12];
     let mut any_m1_suffix = [false; 12];
     for s in (0..11).rev() {
         for t in 0..k {
@@ -1930,6 +2125,8 @@ fn solve_multi_inventory<'a>(
         }
         suffix_wt[s] =
             suffix_wt[s + 1] + slot_cands[s].iter().map(|c| c.weight_tenths).min().unwrap_or(0);
+        suffix_tough[s] =
+            suffix_tough[s + 1] + slot_cands[s].iter().map(|c| c.eff_toughness).max().unwrap_or(0);
         any_m1_suffix[s] = any_m1_suffix[s + 1] || slot_cands[s].iter().any(|c| c.has_minus_one);
     }
 
@@ -1939,9 +2136,11 @@ fn solve_multi_inventory<'a>(
         sc_pairs: &'a [(Option<MultiScEntry<'a>>, Option<MultiScEntry<'a>>, [i32; 3], usize)],
         suffix_vals: [[i32; 3]; 12],
         suffix_wt: [u32; 12],
+        suffix_tough: [u32; 12],
         any_m1_suffix: [bool; 12],
         max_sc: [i32; 3],
         max_weight: u32,
+        min_toughness: u32,
         req_build: [Option<i32>; 3],
         caps: [Option<i32>; 3],
         scales: [i32; 3],
@@ -1995,12 +2194,23 @@ fn solve_multi_inventory<'a>(
             sum
         }
 
-        fn dfs(&mut self, slot: usize, cur_vals: [i32; 3], wt: u32, has_m1: bool, actions: usize) {
+        fn dfs(
+            &mut self,
+            slot: usize,
+            cur_vals: [i32; 3],
+            wt: u32,
+            tough: u32,
+            has_m1: bool,
+            actions: usize,
+        ) {
             self.nodes += 1;
             if self.nodes > 120_000 {
                 return;
             }
             if wt + self.suffix_wt[slot] > self.max_weight {
+                return;
+            }
+            if tough + self.suffix_tough[slot] < self.min_toughness {
                 return;
             }
             let ub_set = self.upper_set_vals(slot, has_m1);
@@ -2015,6 +2225,9 @@ fn solve_multi_inventory<'a>(
                 }
             }
             if slot == 11 {
+                if tough < self.min_toughness {
+                    return;
+                }
                 let mut set_v = [0i32; 3];
                 for (si, set) in self.multi_sets.iter().enumerate() {
                     let (_, b, _) = eval_multi_set_bonus(set, self.counts[si], has_m1);
@@ -2046,7 +2259,7 @@ fn solve_multi_inventory<'a>(
             let cands = &self.slot_cands[slot];
             if cands.is_empty() {
                 self.cur_choice[slot] = None;
-                self.dfs(slot + 1, cur_vals, wt, has_m1, actions);
+                self.dfs(slot + 1, cur_vals, wt, tough, has_m1, actions);
                 return;
             }
 
@@ -2068,6 +2281,10 @@ fn solve_multi_inventory<'a>(
                 if next_w + self.suffix_wt[slot + 1] > self.max_weight {
                     continue;
                 }
+                let next_t = tough + c.eff_toughness;
+                if next_t + self.suffix_tough[slot + 1] < self.min_toughness {
+                    continue;
+                }
                 let eff_set = c.effective_set();
                 if let Some(si) = eff_set {
                     self.counts[si] += 1;
@@ -2078,6 +2295,7 @@ fn solve_multi_inventory<'a>(
                     slot + 1,
                     next_v,
                     next_w,
+                    next_t,
                     has_m1 || c.has_minus_one,
                     actions + c.action_cost(),
                 );
@@ -2086,9 +2304,9 @@ fn solve_multi_inventory<'a>(
                 }
             }
 
-            if self.best_score.is_none() {
+            if self.best_score.is_none() && tough + self.suffix_tough[slot + 1] >= self.min_toughness {
                 self.cur_choice[slot] = None;
-                self.dfs(slot + 1, cur_vals, wt, has_m1, actions);
+                self.dfs(slot + 1, cur_vals, wt, tough, has_m1, actions);
             }
         }
     }
@@ -2099,9 +2317,11 @@ fn solve_multi_inventory<'a>(
         sc_pairs: &sc_pairs,
         suffix_vals,
         suffix_wt,
+        suffix_tough,
         any_m1_suffix,
         max_sc,
         max_weight,
+        min_toughness,
         req_build: *req_build,
         caps,
         scales,
@@ -2114,15 +2334,24 @@ fn solve_multi_inventory<'a>(
         counts: vec![0; multi_sets.len()],
         nodes: 0,
     };
-    solver.dfs(0, [0; 3], 0, false, 0);
+    solver.dfs(0, [0; 3], 0, 0, false, 0);
+    if solver.best_score.is_none() && min_toughness > 0 {
+        solver.min_toughness = 0;
+        solver.nodes = 0;
+        solver.dfs(0, [0; 3], 0, 0, false, 0);
+    }
 
     let mut set_counts: HashMap<usize, usize> = HashMap::new();
+    let mut chosen_set_names: Vec<Option<String>> = Vec::with_capacity(11);
     let mut has_minus_one = false;
     let mut from_gear = 0i32;
     let mut from_scroll = 0i32;
     let mut build_vals = [0i32; 3];
     let mut action_count = 0usize;
     let mut slots_out = Vec::with_capacity(13);
+    let mut gear_tough = 0u32;
+    let mut slot_temper_bonuses = [0u32; 11];
+    let mut has_ult_stamina = false;
 
     for s in 0..11 {
         if let Some(ci) = solver.best_choice[s] {
@@ -2132,6 +2361,11 @@ fn solve_multi_inventory<'a>(
             }
             if let Some(si) = c.effective_set() {
                 *set_counts.entry(si).or_default() += 1;
+            }
+            gear_tough += c.toughness;
+            slot_temper_bonuses[s] = c.toughness_temper_bonus;
+            if s != SUB_WEAPON_SLOT && item_has_ultimate_stamina(c.item) {
+                has_ult_stamina = true;
             }
             let grace_from = c.temper_grace_to.and_then(|_| c.item.grace_name.clone());
             let grace_to = c.temper_grace_to.map(|gi| multi_sets[gi].def.name.clone());
@@ -2148,6 +2382,7 @@ fn solve_multi_inventory<'a>(
             let set_name = grace_to
                 .clone()
                 .or_else(|| item_active_set_name(c.item).map(str::to_string));
+            chosen_set_names.push(set_name.clone());
             if s == SCROLL_SLOT {
                 from_scroll += c.fin_vals[0];
             } else {
@@ -2208,6 +2443,7 @@ fn solve_multi_inventory<'a>(
                 target_contributions,
             });
         } else {
+            chosen_set_names.push(None);
             slots_out.push(StatCapSlotContribution {
                 slot_key: STYLE_SLOTS[s].0.to_string(),
                 slot_label: STYLE_SLOTS[s].1.to_string(),
@@ -2238,6 +2474,7 @@ fn solve_multi_inventory<'a>(
     }
 
     let mut from_sc = 0i32;
+    let mut sc_tough = 0u32;
     let best_sc_pair = &sc_pairs[solver.best_sc_idx];
     for (idx, (entry_opt, (key, label))) in [
         (&best_sc_pair.0, ("yang_1", "阳之座 1")),
@@ -2248,6 +2485,10 @@ fn solve_multi_inventory<'a>(
     {
         if let Some(sc) = entry_opt {
             from_sc += sc.fin_vals[0];
+            sc_tough += item_affix_toughness(sc.item);
+            if item_has_ultimate_stamina(sc.item) {
+                has_ult_stamina = true;
+            }
             for ti in 0..k {
                 build_vals[ti] += sc.fin_vals[ti];
             }
@@ -2359,6 +2600,33 @@ fn solve_multi_inventory<'a>(
 
     let total_raw = from_sets + from_gear + from_scroll + from_sc;
     let (agility, weight_ratio) = agility_from_weight(solver.best_wt, weight_limit);
+    let set_name_refs: Vec<Option<&str>> = chosen_set_names.iter().map(|s| s.as_deref()).collect();
+    let set_tough = compute_set_toughness_bonus(&set_name_refs, has_minus_one, catalog);
+    let total_tough = gear_tough + sc_tough + set_tough;
+    let total_temper_bonus: u32 = slot_temper_bonuses.iter().sum();
+    let total_tough_pot = total_tough + total_temper_bonus;
+    if allow_temper
+        && req.allow_toughness_temper
+        && min_toughness > 0
+        && total_tough < min_toughness
+        && total_tough_pot >= min_toughness
+    {
+        action_count += annotate_toughness_temper_hints(
+            &mut slots_out,
+            &slot_temper_bonuses,
+            min_toughness - total_tough,
+            targets.iter().any(|t| t.prefixes.contains(&TOUGHNESS_PREFIX)),
+        );
+    }
+    let can_reach_aa = stamina >= 150 && has_ult_stamina;
+    let t_grade = toughness_grade(total_tough, can_reach_aa);
+    let t_pot_grade = toughness_grade(total_tough_pot, can_reach_aa);
+    let eff_total_tough = if allow_temper && req.allow_toughness_temper {
+        total_tough_pot
+    } else {
+        total_tough
+    };
+    let toughness_met = (min_toughness > 0).then_some(eff_total_tough >= min_toughness);
     let res = StatCapBuildResult {
         total_raw,
         total_formatted: format_zero_or_raw(&targets[0].fmt, total_raw),
@@ -2381,6 +2649,11 @@ fn solve_multi_inventory<'a>(
         has_minus_one,
         agility,
         weight_ratio,
+        toughness: Some(total_tough),
+        toughness_grade: Some(t_grade),
+        toughness_potential: Some(total_tough_pot),
+        toughness_potential_grade: Some(t_pot_grade),
+        toughness_met,
         action_count,
         active_sets,
         slots: slots_out,
@@ -2404,8 +2677,10 @@ pub(super) fn solve_multi_stat_cap(
     catalog: &GameCatalog,
     temper_rules: &TemperRules,
     scroll_rules: &ScrollRules,
+    stamina: u32,
     weight_limit: u32,
     max_weight: u32,
+    min_toughness: u32,
 ) -> Result<StatCapResponse, String> {
     let ext = external_catalog();
     let mut targets = Vec::with_capacity(specs.len());
@@ -2451,8 +2726,10 @@ pub(super) fn solve_multi_stat_cap(
         catalog,
         temper_rules,
         scroll_rules,
+        stamina,
         weight_limit,
         max_weight,
+        min_toughness,
     );
     finalize_multi_build(&mut theoretical, &th_vals, &ext_vals, &targets);
 
@@ -2469,8 +2746,10 @@ pub(super) fn solve_multi_stat_cap(
             catalog,
             temper_rules,
             scroll_rules,
+            stamina,
             weight_limit,
             max_weight,
+            min_toughness,
         );
         finalize_multi_build(&mut pot, &pot_vals, &ext_vals, &targets);
         let as_is = if req.allow_temper || req.allow_grace_temper {
@@ -2486,8 +2765,10 @@ pub(super) fn solve_multi_stat_cap(
                 catalog,
                 temper_rules,
                 scroll_rules,
+                stamina,
                 weight_limit,
                 max_weight,
+                min_toughness,
             );
             finalize_multi_build(&mut raw_a, &a_vals, &ext_vals, &targets);
             raw_a

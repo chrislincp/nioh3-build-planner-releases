@@ -82,6 +82,50 @@ const capacity: Record<Style, Points> = {
   ],
 };
 
+export const TOUGHNESS_PREFIX = 60609;
+export const ULTIMATE_STAMINA_PREFIX = 17193;
+export type ToughnessGrade = 'C' | 'B' | 'A' | 'AA';
+
+export function toughnessGrade(value: number, canReachAA: boolean): ToughnessGrade {
+  if (value >= 320 && canReachAA) return 'AA';
+  if (value >= 260) return 'A';
+  if (value >= 130) return 'B';
+  return 'C';
+}
+
+export function itemAffixToughness(item: InventoryItem, magic?: number): number {
+  let sum = 0;
+  for (const e of item.effects) {
+    if (e.is_grace || e.is_set_bonus || e.prefix !== TOUGHNESS_PREFIX) continue;
+    if (magic != null && (e.required_magic ?? 0) > magic) continue;
+    sum += e.raw_value;
+  }
+  return sum;
+}
+
+export function armorToughnessLabel(item: InventoryItem): string | null {
+  const base = item.base_toughness ?? 0;
+  const affix = itemAffixToughness(item);
+  if (base <= 0 && affix <= 0) return null;
+  if (base > 0 && affix > 0) return `坚忍 ${base}+${affix}`;
+  if (base > 0) return `坚忍 ${base}`;
+  return `坚忍 +${affix}`;
+}
+
+/** Max extra toughness temperable on an armor piece at the blacksmith (+8 head/chest/arms/feet, +11 legs)
+ *  when it does not already carry a Toughness (60609) effect and has at least one temperable ordinary slot. */
+export function armorTemperableToughnessBonus(item: InventoryItem): number {
+  if (item.kind !== 'armor') return 0;
+  if (item.effects.some((e) => !e.is_grace && !e.is_set_bonus && e.prefix === TOUGHNESS_PREFIX)) {
+    return 0;
+  }
+  const hasOrdinarySlot = item.effects.some(
+    (e) => !e.is_fixed && !e.is_star && !e.is_grace && !e.is_set_bonus,
+  );
+  if (!hasOrdinarySlot) return 0;
+  return item.category === '腿甲' ? 11 : 8;
+}
+
 export function baseWeightCapacity(stamina: number, style: Style): number {
   return Math.round(curve(stamina, capacity[style]));
 }
@@ -152,12 +196,26 @@ export function estimateGrowth({ draft, style, itemByUid, scroll, sets }: Growth
   }
 
   const limit = Math.round(curve(a.stamina, capacity[style]) * (1 + raw(46078) / 1000));
-  const canReachAA = a.stamina >= 150 && totals.has(17193);
+  const canReachAA = a.stamina >= 150 && totals.has(ULTIMATE_STAMINA_PREFIX);
+  let toughnessBase = 0;
+  for (const slot of STYLE_EQUIP_SLOTS) {
+    if (slot.group !== '防具') continue;
+    const uid = draft[style][slot.key];
+    if (uid == null) continue;
+    const item = itemByUid.get(uid);
+    if (item?.base_toughness) toughnessBase += item.base_toughness;
+  }
+  const toughnessBonus = raw(TOUGHNESS_PREFIX);
+  const toughness = toughnessBase + toughnessBonus;
   return {
     life: Math.round((life(a) + raw(45494)) * (1 + raw(53707) / 1000)),
     ki: Math.round(curve(a.heart, ki)) + raw(32617),
     // 能力成长显示基础恢复，不把战斗中的恢复速度百分比直接乘到面板上。
     recovery: tenth(curve(a.heart, heartRecovery) + curve(a.intellect, intellectRecovery)),
+    toughnessBase,
+    toughnessBonus,
+    toughness,
+    toughnessGrade: toughnessGrade(toughness, canReachAA),
     kiDamage: tenth(curve(a.strength, kiDamage)),
     onmyo: power(a.magic) + raw(39916),
     duration: tenth(curve(a.intellect, duration) + raw(30315) / 10),

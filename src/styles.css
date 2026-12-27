@@ -760,7 +760,8 @@ dialog.update-dialog { font-size: 0.9rem; line-height: 1.6; }
   color: var(--text-strong);
 }
 
-.segmented button[aria-pressed='true'] {
+.segmented button[aria-pressed='true'],
+.segmented button[aria-selected='true'] {
   color: var(--text-strong);
   background: var(--seg-active);
   box-shadow: var(--seg-shadow);

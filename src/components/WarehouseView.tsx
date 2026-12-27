@@ -40,6 +40,7 @@ import { SaveTemplateDialog } from './SaveTemplateDialog';
 import { MultiSelectCombobox, Select, type SelectOption } from './Select';
 import { inventoryComparator, isWorn, inventorySortConfig, weaponCategories } from './inventorySort';
 import { weightLabel } from '../data/armorWeights';
+import { armorToughnessLabel } from '../storage/growth';
 import { useEquipmentStyle } from './useEquipmentStyle';
 import type {
   CodexPayload,
@@ -1133,6 +1134,11 @@ export function WarehouseView({
                                   {weightLabel(it)}
                                 </span>
                               )}
+                              {it.kind === 'armor' && armorToughnessLabel(it) && (
+                                <span className="tag" data-tone="muted">
+                                  {armorToughnessLabel(it)}
+                                </span>
+                              )}
                               {unrevealedScroll && (
                                 <span className="tag" data-tone="muted">
                                   未解锁
@@ -1231,6 +1237,9 @@ export function WarehouseView({
                     {selectedItem.rarity_name} · {selectedItem.category} · Lv.{selectedItem.level}
                     {selectedItem.plus_value > 0 ? ` (+${selectedItem.plus_value})` : ''} ·{' '}
                     {selectedItem.location === 'backpack' ? '背包' : selectedItem.location === 'storehouse' ? '仓库' : '绘卷'}
+                    {selectedItem.kind === 'armor' && selectedItem.base_toughness != null && (
+                      <> · 基础坚忍 {selectedItem.base_toughness}</>
+                    )}
                     {selectedItem.scroll_unlocked != null && (
                       <> · {selectedItem.scroll_unlocked ? '已解锁' : '未解锁'}</>
                     )}

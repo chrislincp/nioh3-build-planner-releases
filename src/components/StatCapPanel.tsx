@@ -35,6 +35,7 @@ import {
   type SolverLocation,
   type SolverStyle,
   type StatConstraintMode,
+  type ToughnessTarget,
 } from '../storage/buildSolver';
 import type {
   CodexPayload,
@@ -51,6 +52,13 @@ const AGILITY_OPTIONS: readonly SelectOption<AgilityTarget>[] = [
   { value: 'any', label: '不限' },
   { value: 'B', label: 'B 敏 (≤70%)' },
   { value: 'A', label: 'A 敏 (≤30%)' },
+];
+
+const TOUGHNESS_OPTIONS: readonly SelectOption<ToughnessTarget>[] = [
+  { value: 'any', label: '不限' },
+  { value: 'B', label: 'B 韧 (≥130)' },
+  { value: 'A', label: 'A 韧 (≥260)' },
+  { value: 'AA', label: 'AA 韧 (≥320)' },
 ];
 
 const RARITY_OPTIONS: readonly SelectOption<number>[] = [
@@ -84,6 +92,8 @@ interface SelectedTargetChip {
 interface StatCapTemplateConfig {
   targets: SelectedTargetChip[];
   agility: AgilityTarget;
+  toughness: ToughnessTarget;
+  allowToughnessTemper: boolean;
   minRarity: number;
   location: SolverLocation;
   lockedOnly: boolean;
@@ -103,6 +113,8 @@ interface StatCapTemplate {
 const DEFAULT_STAT_CAP_CONFIG: StatCapTemplateConfig = {
   targets: [{ name: '武技精力消耗降低', thresholdInput: '' }],
   agility: 'any',
+  toughness: 'any',
+  allowToughnessTemper: true,
   minRarity: 0,
   location: 'all',
   lockedOnly: false,
@@ -170,6 +182,7 @@ function describeStatCapConfig(cfg: StatCapTemplateConfig): string {
       .join(' + '),
   ];
   if (cfg.agility !== 'any') parts.push(`${cfg.agility} 敏`);
+  if (cfg.toughness !== 'any') parts.push(`${cfg.toughness} 韧`);
   if (cfg.minRarity === 5) parts.push('仅神宝');
   else if (cfg.minRarity === 4) parts.push('神器+');
   if (cfg.mainWeaponCategory !== 'all') parts.push(cfg.mainWeaponCategory);
@@ -227,6 +240,8 @@ export function StatCapPanel({
     { name: '武技精力消耗降低', thresholdInput: '' },
   ]);
   const [agility, setAgility] = useState<AgilityTarget>('any');
+  const [toughness, setToughness] = useState<ToughnessTarget>('any');
+  const [allowToughnessTemper, setAllowToughnessTemper] = useState<boolean>(true);
   const [minRarity, setMinRarity] = useState<number>(0);
   const [location, setLocation] = useState<SolverLocation>('all');
   const [lockedOnly, setLockedOnly] = useState(false);
@@ -359,6 +374,8 @@ export function StatCapPanel({
         targets: requestTargets,
         style,
         agility,
+        toughness,
+        allow_toughness_temper: allowToughnessTemper,
         min_rarity: minRarity,
         location,
         locked_only: lockedOnly,
@@ -393,6 +410,8 @@ export function StatCapPanel({
     requestTargets,
     style,
     agility,
+    toughness,
+    allowToughnessTemper,
     minRarity,
     location,
     lockedOnly,
@@ -521,6 +540,8 @@ export function StatCapPanel({
     () => ({
       targets: selectedTargets,
       agility,
+      toughness,
+      allowToughnessTemper,
       minRarity,
       location,
       lockedOnly,
@@ -532,6 +553,8 @@ export function StatCapPanel({
     [
       selectedTargets,
       agility,
+      toughness,
+      allowToughnessTemper,
       minRarity,
       location,
       lockedOnly,
@@ -550,6 +573,8 @@ export function StatCapPanel({
   const applyTemplateConfig = (cfg: StatCapTemplateConfig) => {
     setSelectedTargets(cfg.targets.map((t) => ({ ...t })));
     setAgility(cfg.agility);
+    setToughness(cfg.toughness ?? 'any');
+    setAllowToughnessTemper(cfg.allowToughnessTemper ?? true);
     setMinRarity(cfg.minRarity);
     setLocation(cfg.location);
     setLockedOnly(cfg.lockedOnly);
@@ -742,8 +767,23 @@ export function StatCapPanel({
     return map;
   }, [response?.targets]);
 
-  const renderHeroBody = (build: StatCapBuildResult, fallbackHint: string) => {
+  const formatBuildToughnessShort = (build: StatCapBuildResult, showPotential: boolean): string | null => {
+    if (build.toughness == null || !build.toughness_grade) return null;
+    if (
+      showPotential &&
+      allowToughnessTemper &&
+      build.toughness_potential != null &&
+      build.toughness_potential > build.toughness
+    ) {
+      return `坚忍 ${build.toughness}→${build.toughness_potential} (${build.toughness_potential_grade ?? build.toughness_grade})`;
+    }
+    return `坚忍 ${build.toughness} (${build.toughness_grade})`;
+  };
+
+  const renderHeroBody = (build: StatCapBuildResult, fallbackHint: string, showPotential = false) => {
     const totals = build.target_totals ?? [];
+    const toughText = formatBuildToughnessShort(build, showPotential);
+    const toughUnmet = toughness !== 'any' && build.toughness_met === false;
     if (totals.length >= 2) {
       return (
         <>
@@ -768,6 +808,8 @@ export function StatCapPanel({
           <small>
             {fallbackHint}
             {build.agility ? ` · ${build.agility} 敏` : ''}
+            {toughText ? ` · ${toughText}` : ''}
+            {toughUnmet ? `（未达 ${toughness} 韧）` : ''}
           </small>
         </>
       );
@@ -791,6 +833,8 @@ export function StatCapPanel({
               ? `配装 ${build.total_formatted} + 外围 ${build.external_formatted}`
               : fallbackHint}
           {build.agility ? ` · ${build.agility} 敏` : ''}
+          {toughText ? ` · ${toughText}` : ''}
+          {toughUnmet ? `（未达 ${toughness} 韧）` : ''}
         </small>
       </>
     );
@@ -998,9 +1042,10 @@ export function StatCapPanel({
 
           {/* Constraints */}
           <div className="bs-section">
-            <div className="bs-section-title">筛选与负重约束</div>
+            <div className="bs-section-title">筛选与负重 / 坚忍约束</div>
             <div className="bs-constraints-grid">
               <Select label="敏捷要求" value={agility} options={AGILITY_OPTIONS} onChange={setAgility} />
+              <Select label="坚忍要求" value={toughness} options={TOUGHNESS_OPTIONS} onChange={setToughness} />
               <Select label="最低品质" value={minRarity} options={RARITY_OPTIONS} onChange={setMinRarity} />
               <Select label="库存范围" value={location} options={LOCATION_OPTIONS} onChange={setLocation} />
               <Select
@@ -1009,8 +1054,18 @@ export function StatCapPanel({
                 options={weaponOptions}
                 onChange={handleWeaponCategoryChange}
               />
+              <Select label="属性要求" value={statMode} options={STAT_MODE_OPTIONS} onChange={setStatMode} />
             </div>
-            <Select label="属性要求" value={statMode} options={STAT_MODE_OPTIONS} onChange={setStatMode} />
+            {toughness !== 'any' && (
+              <label className="bs-check" title="开启后，求解器在计算加工潜力与理论方案时，会计入防具可加工出的坚忍度（头/胸/手/足 +8、腿甲 +11）">
+                <input
+                  type="checkbox"
+                  checked={allowToughnessTemper}
+                  onChange={(e) => setAllowToughnessTemper(e.target.checked)}
+                />
+                <span>计入防具洗坚忍度（头/胸/手/足 +8，腿甲 +11）</span>
+              </label>
+            )}
             <EnhancedArtSelect
               label="主武器强化武技"
               value={mainWeaponEnhancedArtMode}
@@ -1133,6 +1188,7 @@ export function StatCapPanel({
                       response.inventory_potential.action_count > 0
                         ? `需 ${response.inventory_potential.action_count} 步加工/洗练`
                         : '无需额外加工',
+                      true,
                     )}
                   </button>
                 )}
@@ -1156,6 +1212,7 @@ export function StatCapPanel({
                     isMultiMode
                       ? '全游装备/套装/绘卷/阳之座 + 外围常驻'
                       : `套装 ${response.theoretical.from_sets_formatted} · 装备 ${response.theoretical.from_gear_formatted}`,
+                    true,
                   )}
                 </button>
 
@@ -1174,7 +1231,7 @@ export function StatCapPanel({
                       <TrendingUp size={12} />
                       当前库存即穿（0 加工）
                     </span>
-                    {renderHeroBody(response.inventory_as_is, '不花材料直接穿上')}
+                    {renderHeroBody(response.inventory_as_is, '不花材料直接穿上', false)}
                   </button>
                 )}
               </div>
@@ -1262,6 +1319,21 @@ export function StatCapPanel({
                   {activeBuild.agility && activeBuild.weight_ratio != null && (
                     <span>
                       负重 {activeBuild.weight_ratio.toFixed(1)}%（{activeBuild.agility} 敏）
+                    </span>
+                  )}
+                  {activeBuild.toughness != null && activeBuild.toughness_grade && (
+                    <span
+                      className={
+                        toughness !== 'any' && activeBuild.toughness_met === false
+                          ? 'bs-metric-warn'
+                          : undefined
+                      }
+                      title="坚忍度分档：C <130 · B ≥130 · A ≥260 · AA ≥320（需刚≥150且刚之深奥）"
+                    >
+                      {formatBuildToughnessShort(activeBuild, viewTab !== 'as_is')}
+                      {toughness !== 'any' && activeBuild.toughness_met === false
+                        ? ` · 未达 ${toughness} 韧`
+                        : ''}
                     </span>
                   )}
                   {viewTab !== 'theoretical' && activeBuild.action_count > 0 && (

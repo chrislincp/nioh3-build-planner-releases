@@ -839,7 +839,120 @@ try {
   assert.ok(splHtml.includes('data-draggable="true"'), 'multi-item priority list should be draggable');
   assert.ok(splHtml.includes('武技伤害') && splHtml.includes('#1'), 'priority list should render rank and label');
 
-  console.log('Build solver regression & brute-force oracle checks passed.');
+  // 11. Toughness constraint, temper bridging (+8/+11), sub-weapon exclusion & diagnosis
+  const editableEff = {
+    slot: 2, prefix: 555, effect_id: 555, name: '体力', raw_value: 20, formatted_value: '+20',
+    is_star: false, is_grace: false, is_set_bonus: false, is_fixed: false, is_tempered: false,
+    is_accessory_skill: false, is_soul_core_special: false, has_flag_0x08: false,
+    conflict_pool: 0, meta_b9: 0, meta_b10: 0, recognized: true,
+  };
+  const toughAffix = (val) => ({
+    slot: 3, prefix: 60609, effect_id: 21814, name: '坚忍度', raw_value: val, formatted_value: `+${val}`,
+    is_star: false, is_grace: false, is_set_bonus: false, is_fixed: false, is_tempered: false,
+    is_accessory_skill: false, is_soul_core_special: false, has_flag_0x08: false,
+    conflict_pool: 0, meta_b9: 0, meta_b10: 0, recognized: true,
+  });
+  // 5 armor pieces totaling 235 base toughness (short of A=260 by 25), all with an editable slot (temperable up to +43 -> 278!)
+  const toughItems = [
+    mkItem({ uid: 9001, kind: 'melee_weapon', category: '刀', grace_name: '稻荷神的恩宠', effects: [editableEff] }),
+    // Sub weapon carries +50 toughness affix — must NOT count because sub-weapon passives are inactive!
+    mkItem({ uid: 9002, kind: 'melee_weapon', category: '枪', grace_name: '稻荷神的恩宠', effects: [toughAffix(50)] }),
+    mkItem({ uid: 9003, kind: 'armor', category: '头盔', grace_name: '稻荷神的恩宠', base_weight_tenths: 30, base_toughness: 35, effects: [editableEff] }),
+    mkItem({ uid: 9004, kind: 'armor', category: '胸甲', grace_name: '稻荷神的恩宠', base_weight_tenths: 60, base_toughness: 75, effects: [editableEff] }),
+    mkItem({ uid: 9005, kind: 'armor', category: '护手', grace_name: '稻荷神的恩宠', base_weight_tenths: 30, base_toughness: 35, effects: [editableEff] }),
+    mkItem({ uid: 9006, kind: 'armor', category: '腿甲', grace_name: '稻荷神的恩宠', base_weight_tenths: 50, base_toughness: 55, effects: [editableEff] }),
+    mkItem({ uid: 9007, kind: 'armor', category: '足具', grace_name: '稻荷神的恩宠', base_weight_tenths: 30, base_toughness: 35, effects: [editableEff] }),
+    mkItem({ uid: 9008, kind: 'accessory', category: '饰品', grace_name: '稻荷神的恩宠', base_weight_tenths: 1, effects: [minusOne()] }),
+  ];
+
+  // Without temper allowance, 235 < 260 fails A-toughness (even though sub weapon #9002 has +50 toughness!) and offers enable_toughness_temper
+  const resToughNoTemper = solveBuild(
+    toughItems,
+    {
+      style: 'samurai',
+      targets: [{ setName: '稻荷神的恩宠', targetPieces: 6, requireEthereal: false }],
+      agility: 'any',
+      toughness: 'A',
+      allowToughnessTemper: false,
+      minRarity: 0,
+      location: 'all',
+      lockedOnly: false,
+      statMode: 'any',
+      pinnedSlots: { main_weapon: toughItems[0], sub_weapon: toughItems[1] },
+      preferredStars: [],
+      attributes: baseAttrs,
+    },
+    codexSets,
+    getStyle,
+  );
+  assert.equal(resToughNoTemper.solutions.length, 0, '235 base toughness without temper must not reach A (260), and sub-weapon +50 must not count');
+  assert.ok(
+    resToughNoTemper.diagnosis.some((d) => d.action?.kind === 'enable_toughness_temper'),
+    'should suggest enabling armor toughness temper to reach A toughness',
+  );
+
+  // With temper allowance, 235 + 43 = 278 >= 260 succeeds and reports exact 3 needed temper slots (legs +11, 2x +8 = +27 >= 25)
+  const resToughWithTemper = solveBuild(
+    toughItems,
+    {
+      style: 'samurai',
+      targets: [{ setName: '稻荷神的恩宠', targetPieces: 6, requireEthereal: false }],
+      agility: 'any',
+      toughness: 'A',
+      allowToughnessTemper: true,
+      minRarity: 0,
+      location: 'all',
+      lockedOnly: false,
+      statMode: 'any',
+      pinnedSlots: { main_weapon: toughItems[0], sub_weapon: toughItems[1] },
+      preferredStars: [],
+      attributes: baseAttrs,
+    },
+    codexSets,
+    getStyle,
+  );
+  assert.ok(resToughWithTemper.solutions.length >= 1, 'with armor temper allowance, 235+43=278 should reach A toughness');
+  const ts = resToughWithTemper.solutions[0];
+  assert.equal(ts.toughness, 235);
+  assert.equal(ts.toughnessGrade, 'B');
+  assert.equal(ts.toughnessTemperBonus, 43);
+  assert.equal(ts.toughnessPotential, 278);
+  assert.equal(ts.toughnessPotentialGrade, 'A');
+  assert.deepEqual(ts.toughnessTemperNeededSlots, ['腿甲(+11)', '头盔(+8)', '胸甲(+8)']);
+
+  // Unreachable AA (320) even with temper (278 < 320) offers relax_toughness
+  const resToughUnreachable = solveBuild(
+    toughItems,
+    {
+      style: 'samurai',
+      targets: [{ setName: '稻荷神的恩宠', targetPieces: 6, requireEthereal: false }],
+      agility: 'any',
+      toughness: 'AA',
+      allowToughnessTemper: true,
+      minRarity: 0,
+      location: 'all',
+      lockedOnly: false,
+      statMode: 'any',
+      pinnedSlots: { main_weapon: toughItems[0], sub_weapon: toughItems[1] },
+      preferredStars: [],
+      attributes: baseAttrs,
+    },
+    codexSets,
+    getStyle,
+  );
+  assert.equal(resToughUnreachable.solutions.length, 0);
+  assert.ok(
+    resToughUnreachable.diagnosis.some((d) => d.action?.kind === 'relax_toughness'),
+    'unreachable AA toughness should offer relax_toughness diagnosis',
+  );
+
+  // Template config description & normalization preserves toughness
+  const normTough = normalizeSolverTemplateConfig({ ...DEFAULT_SOLVER_CONFIG, toughness: 'A', allowToughnessTemper: false });
+  assert.equal(normTough.toughness, 'A');
+  assert.equal(normTough.allowToughnessTemper, false);
+  assert.ok(describeSolverConfig(normTough).includes('A韧'));
+
+  console.log('Build solver regression, toughness constraints & brute-force oracle checks passed.');
 } finally {
   await vite.close();
 }

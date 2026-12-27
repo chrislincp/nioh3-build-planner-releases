@@ -38,6 +38,9 @@ pub fn synthetic_catalog() -> GameCatalog {
                 style_hint: style,
                 armor_weight: weight,
                 base_weight_tenths: None,
+                base_toughness: None,
+                divine_weight_tenths: None,
+                divine_toughness: None,
                 fixed_set_eid: None,
                 fixed_innate_eid: None,
                 stat_reqs: if matches!(kind, ItemKind::Armor) {

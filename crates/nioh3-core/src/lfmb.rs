@@ -44,11 +44,42 @@ pub struct ItemDef {
     /// Armor or accessory mass in tenths, before remodeling ([282] +0x98).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_weight_tenths: Option<u16>,
+    /// Base armor toughness from `archive_03[282] +0x0FC` (low-tier / non-Divine row).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_toughness: Option<u16>,
+    /// Divine/Ethereal (`rarity >= 4`) armor mass in tenths from the `+0x160` linked row `+0x98`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divine_weight_tenths: Option<u16>,
+    /// Divine/Ethereal (`rarity >= 4`) armor toughness from the `+0x160` linked row `+0x0FC`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divine_toughness: Option<u16>,
     pub fixed_set_eid: Option<u16>,
     pub fixed_innate_eid: Option<u16>,
     /// Required attributes in Nioh 3 canonical order: `[体, 心, 刚, 武, 技, 智, 咒]`.
     #[serde(default)]
     pub stat_reqs: [u8; 7],
+}
+
+impl ItemDef {
+    /// Effective armor/accessory mass in tenths for a given item rarity.
+    /// Divine & Ethereal armors (`rarity >= 4`) use the `+0x160` linked template row when present.
+    pub fn effective_weight_tenths(&self, rarity: u8) -> Option<u16> {
+        if rarity >= 4 {
+            self.divine_weight_tenths.or(self.base_weight_tenths)
+        } else {
+            self.base_weight_tenths
+        }
+    }
+
+    /// Effective armor toughness for a given item rarity.
+    /// Divine & Ethereal armors (`rarity >= 4`) use the `+0x160` linked template row when present.
+    pub fn effective_toughness(&self, rarity: u8) -> Option<u16> {
+        if rarity >= 4 {
+            self.divine_toughness.or(self.base_toughness)
+        } else {
+            self.base_toughness
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -813,6 +844,25 @@ fn build_catalog_from_tables(
 
     // 3. Master items (a03[282], stride 0x1A0)
     let cnt282 = u32_le(raw282, 4) as usize;
+    // Pre-index (weight, toughness) by item_id so armor rows can resolve their `+0x160` Divine/Ethereal template row.
+    let mut raw282_armor_stats: HashMap<u16, (Option<u16>, Option<u16>)> =
+        HashMap::with_capacity(cnt282 / 3);
+    for r in 0..cnt282 {
+        let base = 8 + r * 0x1A0;
+        if base + 0x1A0 > raw282.len() {
+            break;
+        }
+        let iid = u16_le(raw282, base + 0x152);
+        if iid == 0 {
+            continue;
+        }
+        let (_, kind, _, _) = classify_category(raw282[base + 0x15C]);
+        if matches!(kind, ItemKind::Armor) {
+            let wt = Some(u16_le(raw282, base + 0x98)).filter(|&v| v != 0 && v != u16::MAX);
+            let tough = Some(u16_le(raw282, base + 0xFC)).filter(|&v| v != 0 && v != u16::MAX);
+            raw282_armor_stats.insert(iid, (wt, tough));
+        }
+    }
     let mut items: HashMap<u16, ItemDef> = HashMap::with_capacity(cnt282);
     let mut shortcut_set = std::collections::BTreeSet::new();
     for r in 0..cnt282 {
@@ -884,6 +934,16 @@ fn build_catalog_from_tables(
 
         let fixed_set = u16_le(raw282, base + 0x154);
         let fixed_innate = u16_le(raw282, base + 0x158);
+        let divine_ref_id = u16_le(raw282, base + 0x160);
+        let (divine_weight_tenths, divine_toughness) =
+            if matches!(kind, ItemKind::Armor) && divine_ref_id != 0 {
+                raw282_armor_stats
+                    .get(&divine_ref_id)
+                    .copied()
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
         items.insert(
             iid,
             ItemDef {
@@ -901,6 +961,11 @@ fn build_catalog_from_tables(
                 base_weight_tenths: matches!(kind, ItemKind::Armor | ItemKind::Accessory)
                     .then(|| u16_le(raw282, base + 0x98))
                     .filter(|&v| v != 0 && v != u16::MAX),
+                base_toughness: matches!(kind, ItemKind::Armor)
+                    .then(|| u16_le(raw282, base + 0xFC))
+                    .filter(|&v| v != 0 && v != u16::MAX),
+                divine_weight_tenths,
+                divine_toughness,
                 fixed_set_eid: (fixed_set != 0).then_some(fixed_set),
                 fixed_innate_eid: (fixed_innate != 0).then_some(fixed_innate),
                 stat_reqs,
