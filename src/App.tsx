@@ -688,7 +688,8 @@ export default function App() {
   }, [watchEnabled]);
 
   const snap = payload?.snapshot ?? null;
-  const ready = Boolean(payload?.save_path && !externalChange);
+  const loaded = Boolean(payload?.save_path);
+  const ready = Boolean(loaded && !externalChange);
   const canWriteLock = ready && !!snap?.capabilities.write_lock_enabled;
   const canTransfer = ready && !!snap?.capabilities.transfer_enabled;
   const canNative = ready && !!snap?.capabilities.native_set_write_enabled;
@@ -696,8 +697,9 @@ export default function App() {
   const canCommit = ready && (!stagedLockDetails.length || canWriteLock)
     && (!stagedTransferDetails.length || canTransfer)
     && (!(nativeEdits.length || stagedDeleteNativeSetDetails.length) || canNative);
-  const canPlan = (kind: InventoryItem['kind'] | 'equipment') => ready &&
-    !payload?.compatibility.disabled[kind === 'soul_core' || kind === 'scroll' ? kind : 'equipment'];
+  const planDisabledReason = (kind: InventoryItem['kind'] | 'equipment') =>
+    payload?.compatibility.disabled[kind === 'soul_core' || kind === 'scroll' ? kind : 'equipment'];
+  const canPlan = (kind: InventoryItem['kind'] | 'equipment') => loaded && !planDisabledReason(kind);
   const buildKey = payload?.compatibility.build ?? 'unknown';
   const compatibilityWarning = payload && !payload.compatibility.verified && warnedBuild !== buildKey && (
     <div className="warning-box">当前游戏版本尚未完成实机验证。首次写入前，建议另存一份完整存档备份。</div>
@@ -1284,6 +1286,7 @@ export default function App() {
                 writable={canWriteLock}
                 canTransfer={canTransfer}
                 canPlan={canPlan}
+                planDisabledReason={planDisabledReason}
                 items={effectiveItems}
                 stats={effectiveStats}
                 nativeSets={snap.native_sets}

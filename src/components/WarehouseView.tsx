@@ -62,6 +62,7 @@ interface WarehouseViewProps {
   writable: boolean;
   canTransfer: boolean;
   canPlan: (kind: InventoryItem['kind']) => boolean;
+  planDisabledReason?: (kind: InventoryItem['kind']) => string | undefined;
   items: InventoryItem[];
   stats: SnapshotStats;
   nativeSets: NativeEquipmentSet[];
@@ -119,7 +120,7 @@ export function WarehouseView({
   onScopeChange,
   ledger,
   writable,
-  canTransfer, canPlan,
+  canTransfer, canPlan, planDisabledReason,
   stagedUidSet,
   stagedLocks,
   onQuickCleanup,
@@ -1283,6 +1284,7 @@ export function WarehouseView({
                       type="button"
                       className={selectedItem.location === 'scrolls' ? 'primary sm' : 'sm'}
                       disabled={!canPlan(selectedItem.kind)}
+                      title={planDisabledReason?.(selectedItem.kind)}
                       onClick={() => setPlannerItem(selectedItem)}
                     >
                       <Sparkles size={11} />{' '}
