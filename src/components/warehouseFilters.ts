@@ -1,7 +1,7 @@
 import type { InventoryItem, StyleKind, TemplateScope } from '../types';
 import { defaultItemSearch, isVisibleSetName, itemMatcher, type useItemSearchOptions } from './ItemSearchFields';
 import { sortOptions, type SortMode } from './inventorySort';
-import { matchesWeaponMark, type WeaponMark } from './WeaponMark';
+import { matchesEnhancedArt, matchesWeaponMark, type EnhancedArtMode, type WeaponMark } from './WeaponMark';
 import { matchesStyle } from './useEquipmentStyle';
 
 export const ARMOR_PARTS = ['头盔', '胸甲', '腿甲', '足具'];
@@ -13,6 +13,8 @@ export interface WarehouseFilters {
   search: typeof defaultItemSearch;
   categoryFilter: string;
   weaponMark: WeaponMark;
+  enhancedArtMode?: EnhancedArtMode;
+  enhancedArts?: string[];
   styleFilter: 'all' | 'samurai' | 'ninja';
   minRarity: number;
   minPlus: number;
@@ -44,6 +46,8 @@ export const defaultWarehouseFilters: WarehouseFilters = {
   search: defaultItemSearch,
   categoryFilter: 'all',
   weaponMark: 'all',
+  enhancedArtMode: 'any',
+  enhancedArts: [],
   styleFilter: 'all',
   minRarity: 0,
   minPlus: 0,
@@ -103,7 +107,13 @@ export function warehouseMatcher(
   const { search, categoryFilter, styleFilter, minRarity, minPlus, starFilter, lockFilter, scrollUnlockFilter } = filters;
   const matches = itemMatcher(search);
   return (item: InventoryItem) => {
-    if (!matchesPart(item, categoryFilter) || !matchesWeaponMark(item, filters.weaponMark)) return false;
+    if (
+      !matchesPart(item, categoryFilter) ||
+      !matchesWeaponMark(item, filters.weaponMark) ||
+      !matchesEnhancedArt(item, filters.enhancedArtMode ?? 'any', filters.enhancedArts ?? [])
+    ) {
+      return false;
+    }
     if (styleFilter !== 'all' && !matchesStyle(getItemStyle(item), styleFilter)) return false;
     if (item.rarity < minRarity || item.plus_value < minPlus) return false;
     if (lockFilter === 'locked' && !item.locked) return false;
@@ -132,6 +142,9 @@ export function describeFilters(filters: WarehouseFilters) {
   if (styleFilter !== 'all') parts.push(styleFilter === 'samurai' ? '武士' : '忍者');
   if (categoryFilter !== 'all') parts.push(partLabels[categoryFilter] ?? categoryFilter);
   if (filters.weaponMark !== 'all') parts.push(filters.weaponMark === 'crucible' ? '地狱武器' : '普通武器');
+  if (filters.enhancedArtMode === 'has') parts.push('有强化武技');
+  else if (filters.enhancedArtMode === 'none') parts.push('无强化武技');
+  if (filters.enhancedArts?.length) parts.push('强化武技 ' + filters.enhancedArts.join(' / '));
   if (selectedGraces.length) parts.push(selectedGraces.join(' / '));
   if (selectedEffects.length) {
     const mode = selectedEffects.length > 1 ? (matchAnyEffect ? '任一命中 ' : '同时满足 ') : '';

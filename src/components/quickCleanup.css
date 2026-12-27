@@ -110,9 +110,9 @@ dialog.panel.quick-cleanup {
   min-width: 0;
 }
 .qc-results { padding-left: 1rem; }
-.qc-range { gap: .45rem; }
-.qc-range .field { flex: 1; min-width: 0; }
-.qc-range input { flex: 1.55; min-width: 8rem; }
+.qc-range { gap: .45rem; flex-wrap: wrap; }
+.qc-range .field { flex: 1 1 7.2rem; min-width: 6.8rem; }
+.qc-range input { flex: 1.55 1 10rem; min-width: 8.5rem; }
 .qc-list {
   flex: 1;
   min-height: 0;

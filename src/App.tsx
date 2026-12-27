@@ -21,7 +21,7 @@ import { lastSavePath, startupPaths, rememberSave, saveCandidates, savePathKey, 
 import { Dialog } from './components/Dialog';
 import { CompatibilityBadge } from './components/CompatibilityBadge';
 import { DesktopUpdates } from './components/DesktopUpdates';
-import { loadBuildLibrary, nativeCapacity, NATIVE_SET_LIMIT, planStatus } from './storage/builds';
+import { nativeCapacity, NATIVE_SET_LIMIT, type BuildLibrary } from './storage/builds';
 import {
   applyStagedEdits,
   autoDetectPaths,
@@ -147,6 +147,12 @@ export default function App() {
     }
   }, []);
   const [pendingDraft, setPendingDraft] = useState(false);
+  const [workshopSessionToken, setWorkshopSessionToken] = useState(0);
+  const [workshopSession, setWorkshopSession] = useState<{
+    token: number;
+    scope: string | undefined;
+    library: BuildLibrary;
+  } | null>(null);
   const [saveError, setSaveError] = useState('');
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const [commandOpen, setCommandOpen] = useState(false);
@@ -160,6 +166,12 @@ export default function App() {
   // Local staged edits (zero disk writes until user clicks 「写入存档」!)
   const [cleanupOpen, setCleanupOpen] = useState(false);
   const [codexGraceFilter, setCodexGraceFilter] = useState<{ name: string; token: number } | null>(null);
+  const [codexEnhancedArtFilter, setCodexEnhancedArtFilter] = useState<{
+    weaponCategory: string;
+    style: 'samurai' | 'ninja';
+    artName: string;
+    token: number;
+  } | null>(null);
   const [stagedLocks, setStagedLocks] = useState<Record<number, StagedLock>>({});
   const [stagedTransfers, setStagedTransfers] = useState<Record<number, TransferDirection>>({});
   const [nativeEdits, setNativeEdits] = useState<NativeEdit[]>([]);
@@ -235,7 +247,6 @@ export default function App() {
   }, []);
 
   useLayoutEffect(() => {
-    setPendingDraft(loadBuildLibrary(saveScope)?.plans.some(plan => planStatus(plan) !== '已保存') ?? false);
     setRollbackTarget(null);
     setCommitDialogOpen(false);
     setTemplates([]);
@@ -281,6 +292,9 @@ export default function App() {
       }
       rememberSave(res);
       clearStagedEdits();
+      setWorkshopSessionToken((t) => t + 1);
+      setWorkshopSession(null);
+      setPendingDraft(false);
       setSaveError('');
       setExternalChange(null);
       setPayload(res);
@@ -647,6 +661,9 @@ export default function App() {
     try {
       await closeSessionBackend();
       clearStagedEdits();
+      setWorkshopSessionToken((t) => t + 1);
+      setWorkshopSession(null);
+      setPendingDraft(false);
       setPayload(null);
       setExternalChange(null);
       setPage('workbench');
@@ -1280,6 +1297,7 @@ export default function App() {
                 stagedLocks={stagedLocks}
                 onQuickCleanup={() => setCleanupOpen(true)}
                 externalGraceFilter={codexGraceFilter}
+                externalEnhancedArtFilter={codexEnhancedArtFilter}
                 onStageLocks={handleStageLocks}
                 onStageTransfers={handleStageTransfers}
               />
@@ -1298,6 +1316,7 @@ export default function App() {
               items={effectiveItems}
               nativeSets={snap.native_sets}
               nativeEdits={nativeEdits}
+              codex={payload.codex}
               scope={payload.save_scope}
               startKind={scope === 'soul_cores' ? '魂核' : '饰品'}
               staged={stagedUidSet}
@@ -1317,8 +1336,18 @@ export default function App() {
 
           {page === 'builds' && (
             <BuildWorkshopView
-              key={saveScope}
+              key={`${saveScope ?? 'offline'}:${workshopSessionToken}`}
               saveScope={saveScope}
+              sessionLibrary={
+                workshopSession &&
+                workshopSession.token === workshopSessionToken &&
+                workshopSession.scope === saveScope
+                  ? workshopSession.library
+                  : null
+              }
+              onSessionLibraryChange={(library) =>
+                setWorkshopSession({ token: workshopSessionToken, scope: saveScope, library })
+              }
               capacity={capacity}
               onPendingDraftChange={setPendingDraft}
               items={effectiveItems}
@@ -1348,6 +1377,11 @@ export default function App() {
               onFilterInWarehouse={snap ? (setName) => {
                 setScope('equipment');
                 setCodexGraceFilter({ name: setName, token: Date.now() });
+                setPage('warehouse');
+              } : undefined}
+              onFilterEnhancedArtInWarehouse={snap ? (weaponCategory, style, artName) => {
+                setScope('equipment');
+                setCodexEnhancedArtFilter({ weaponCategory, style, artName, token: Date.now() });
                 setPage('warehouse');
               } : undefined}
               onGoWorkbench={() => setPage('workbench')}

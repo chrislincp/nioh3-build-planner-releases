@@ -35,6 +35,7 @@ pub mod patch;
 pub mod scroll_sim;
 pub mod scroll_solver;
 pub mod soul_core_planner;
+pub mod stat_cap_planner;
 pub mod temper_rules;
 
 #[cfg(test)]

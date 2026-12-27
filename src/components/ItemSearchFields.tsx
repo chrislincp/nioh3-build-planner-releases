@@ -42,7 +42,11 @@ export function itemMatcher(search: ItemSearch) {
 
   return (item: InventoryItem, visible: boolean, soulSlot?: SoulCoreSlotKey) => {
     if (names.length) {
-      const extraName = soulTalismanLabels(item, soulSlot).map((charm) => charm.label).join(' ');
+      const extraName = [
+        ...soulTalismanLabels(item, soulSlot).map((charm) => charm.label),
+        item.enhanced_martial_art_name ?? '',
+        item.crucible_martial_art_name ?? '',
+      ].filter(Boolean).join(' ');
       const label = `${item.name} ${item.category} 0x${item.item_id.toString(16)} ${extraName}`.toLowerCase();
       if (!names.every((word) => label.includes(word))) return false;
     }

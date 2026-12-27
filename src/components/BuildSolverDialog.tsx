@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -19,7 +19,8 @@ import { EquipmentPlannerDialog } from './EquipmentPlannerDialog';
 import { ItemSummary } from './ItemSummary';
 import { MultiSelectCombobox, Select, type SelectOption } from './Select';
 import { StarPriorityList } from './StarPriorityList';
-import { CrucibleTag } from './WeaponMark';
+import { StatCapPanel } from './StatCapPanel';
+import { buildEnhancedArtOptions, EnhancedArtSelect, pruneEnhancedArts, WeaponTraitRow, type EnhancedArtMode } from './WeaponMark';
 import { isVisibleSetName } from './ItemSearchFields';
 import { matchesStyle, type useEquipmentStyle } from './useEquipmentStyle';
 import {
@@ -55,7 +56,7 @@ import {
   type SolverTemplateConfig,
   type StatConstraintMode,
 } from '../storage/buildSolver';
-import type { CodexPayload, InventoryItem, SetBonusDef } from '../types';
+import type { CodexPayload, InventoryItem, SetBonusDef, StatCapBuildResult } from '../types';
 import './buildSolver.css';
 
 interface BuildSolverDialogProps {
@@ -68,11 +69,18 @@ interface BuildSolverDialogProps {
   scrollByKey: ReadonlyMap<string, InventoryItem>;
   maxCharLevel: number | null;
   canPlanEquipment: boolean;
+  canPlanSoulCore?: boolean;
+  canPlanScroll?: boolean;
   getItemStyle: ReturnType<typeof useEquipmentStyle>;
   onApply: (
     style: SolverStyle,
     solution: SolverSolution,
     applyAttributes: boolean,
+  ) => void;
+  onApplyStatCap?: (
+    style: SolverStyle,
+    build: StatCapBuildResult,
+    recommendedGuardianSpiritId?: number | null,
   ) => void;
   onClose: () => void;
 }
@@ -161,10 +169,31 @@ export function BuildSolverDialog({
   scrollByKey,
   maxCharLevel,
   canPlanEquipment,
+  canPlanSoulCore = false,
+  canPlanScroll = false,
   getItemStyle,
   onApply,
+  onApplyStatCap,
   onClose,
 }: BuildSolverDialogProps) {
+  const [solverMode, setSolverMode] = useState<'set' | 'stat_cap'>('set');
+  const [statCapSelection, setStatCapSelection] = useState<{
+    build: StatCapBuildResult | null;
+    style: SolverStyle;
+    label: string;
+    recommendedGuardianSpiritId: number | null;
+  }>({ build: null, style: initialStyle, label: '', recommendedGuardianSpiritId: null });
+  const handleStatCapSelectionChange = useCallback(
+    (
+      build: StatCapBuildResult | null,
+      st: SolverStyle,
+      label: string,
+      recommendedGuardianSpiritId: number | null = null,
+    ) => {
+      setStatCapSelection({ build, style: st, label, recommendedGuardianSpiritId });
+    },
+    [],
+  );
   const [style, setStyle] = useState<SolverStyle>(initialStyle);
   const [targets, setTargets] = useState<TargetRow[]>(() => [makeTargetRow()]);
   const [allowGraceTemper, setAllowGraceTemper] = useState(DEFAULT_SOLVER_CONFIG.allowGraceTemper);
@@ -175,6 +204,12 @@ export function BuildSolverDialog({
   const [statMode, setStatMode] = useState<StatConstraintMode>(DEFAULT_SOLVER_CONFIG.statMode);
   const [mainWeaponCategory, setMainWeaponCategory] = useState(DEFAULT_SOLVER_CONFIG.mainWeaponCategory);
   const [subWeaponCategory, setSubWeaponCategory] = useState(DEFAULT_SOLVER_CONFIG.subWeaponCategory);
+  const [mainWeaponEnhancedArtMode, setMainWeaponEnhancedArtMode] = useState<EnhancedArtMode>(
+    DEFAULT_SOLVER_CONFIG.mainWeaponEnhancedArtMode ?? 'any',
+  );
+  const [mainWeaponEnhancedArts, setMainWeaponEnhancedArts] = useState<string[]>(
+    DEFAULT_SOLVER_CONFIG.mainWeaponEnhancedArts ?? [],
+  );
   const [subWeaponAsPendant, setSubWeaponAsPendant] = useState(DEFAULT_SOLVER_CONFIG.subWeaponAsPendant);
   const [rangedAsPendant, setRangedAsPendant] = useState(DEFAULT_SOLVER_CONFIG.rangedAsPendant);
   const [pinnedSlots, setPinnedSlots] = useState<Partial<Record<SolverSlotKey, InventoryItem>>>({});
@@ -241,6 +276,8 @@ export function BuildSolverDialog({
     setStatMode(cfg.statMode);
     setMainWeaponCategory(cfg.mainWeaponCategory);
     setSubWeaponCategory(cfg.subWeaponCategory);
+    setMainWeaponEnhancedArtMode(cfg.mainWeaponEnhancedArtMode ?? 'any');
+    setMainWeaponEnhancedArts([...(cfg.mainWeaponEnhancedArts ?? [])]);
     setSubWeaponAsPendant(cfg.subWeaponAsPendant);
     setRangedAsPendant(cfg.rangedAsPendant);
     setPreferredStars([...cfg.preferredStars]);
@@ -253,6 +290,8 @@ export function BuildSolverDialog({
     setStyle(next);
     setMainWeaponCategory('all');
     setSubWeaponCategory('all');
+    setMainWeaponEnhancedArtMode('any');
+    setMainWeaponEnhancedArts([]);
     setPinnedSlots({});
     setSelectedPlanIdx(0);
     setExpandedSlot(null);
@@ -375,6 +414,16 @@ export function BuildSolverDialog({
       }));
   }, [styleScopedItems]);
 
+  const mainWeaponEnhancedArtOptions = useMemo(
+    () =>
+      buildEnhancedArtOptions(
+        items.filter((it) => it.kind === 'melee_weapon' && matchesStyle(getItemStyle(it), style)),
+        codex?.enhanced_martial_arts,
+        { style, weaponCategory: mainWeaponCategory },
+      ),
+    [items, getItemStyle, style, codex?.enhanced_martial_arts, mainWeaponCategory],
+  );
+
   const activeTargets = useMemo(
     () => targets.filter((t) => t.setName.trim().length > 0),
     [targets],
@@ -396,6 +445,8 @@ export function BuildSolverDialog({
       statMode,
       mainWeaponCategory,
       subWeaponCategory,
+      mainWeaponEnhancedArtMode,
+      mainWeaponEnhancedArts,
       subWeaponAsPendant,
       rangedAsPendant,
       preferredStars,
@@ -411,6 +462,8 @@ export function BuildSolverDialog({
       statMode,
       mainWeaponCategory,
       subWeaponCategory,
+      mainWeaponEnhancedArtMode,
+      mainWeaponEnhancedArts,
       subWeaponAsPendant,
       rangedAsPendant,
       preferredStars,
@@ -488,11 +541,14 @@ export function BuildSolverDialog({
     if (mainWeaponCategory !== 'all') {
       parts.push(`主:${style === 'ninja' ? (NINJA_WEAPON_LABELS[mainWeaponCategory] ?? mainWeaponCategory) : mainWeaponCategory}`);
     }
+    if (mainWeaponEnhancedArtMode === 'has') parts.push('有强化武技');
+    else if (mainWeaponEnhancedArtMode === 'none') parts.push('无强化武技');
+    if (mainWeaponEnhancedArts.length > 0) parts.push(`强化:${mainWeaponEnhancedArts.join('/')}`);
     if (subWeaponCategory !== 'all') {
       parts.push(`副:${style === 'ninja' ? (NINJA_WEAPON_LABELS[subWeaponCategory] ?? subWeaponCategory) : subWeaponCategory}`);
     }
     return parts.join(' · ');
-  }, [subWeaponAsPendant, rangedAsPendant, location, lockedOnly, statMode, mainWeaponCategory, subWeaponCategory, style]);
+  }, [subWeaponAsPendant, rangedAsPendant, location, lockedOnly, statMode, mainWeaponCategory, mainWeaponEnhancedArtMode, mainWeaponEnhancedArts, subWeaponCategory, style]);
 
   const draftPresets = useMemo(() => {
     const gear = STYLE_EQUIP_SLOTS.map((s) => draftStyleSlots[s.key]).filter(
@@ -627,6 +683,8 @@ export function BuildSolverDialog({
       statMode,
       mainWeaponCategory,
       subWeaponCategory,
+      mainWeaponEnhancedArtMode,
+      mainWeaponEnhancedArts,
       pinnedSlots,
       preferredStars,
       attributes: activeDraft.attributes,
@@ -663,6 +721,8 @@ export function BuildSolverDialog({
     statMode,
     mainWeaponCategory,
     subWeaponCategory,
+    mainWeaponEnhancedArtMode,
+    mainWeaponEnhancedArts,
     pinnedSlots,
     preferredStars,
     activeDraft.attributes,
@@ -752,6 +812,8 @@ export function BuildSolverDialog({
       case 'relax_weapons':
         setMainWeaponCategory('all');
         setSubWeaponCategory('all');
+        setMainWeaponEnhancedArtMode('any');
+        setMainWeaponEnhancedArts([]);
         break;
     }
   };
@@ -770,18 +832,57 @@ export function BuildSolverDialog({
     <>
       <Dialog ref={dialogRef} onDismiss={onClose} className="panel build-solver" aria-labelledby="bs-title">
         <div className="bs-head">
-          <div>
+          <div className="bs-head-left">
             <h2 id="bs-title">
               <Sparkles size={16} style={{ verticalAlign: -2, marginRight: 6, color: 'var(--accent)' }} />
-              智能配装求解
+              {solverMode === 'stat_cap' ? '极限属性配装' : '智能配装求解'}
             </h2>
-            <small>从库存自动计算「神宝优先」与「星号优先」两套视角配装；应用后仅更新当前草稿，不修改存档。</small>
+            <small>
+              {solverMode === 'stat_cap'
+                ? '支持 1～3 项属性自由组合或设保底；对照全游理论天花板与当前库存极限。'
+                : '从库存自动计算「神宝优先」与「星号优先」两套视角配装；应用后仅更新当前草稿，不修改存档。'}
+            </small>
           </div>
-          <button type="button" className="quiet sm" aria-label="关闭智能配装" onClick={onClose}>
-            <X size={16} />
-          </button>
+          <div className="bs-head-right">
+            <div className="segmented" role="tablist" aria-label="求解模式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={solverMode === 'set'}
+                aria-pressed={solverMode === 'set'}
+                onClick={() => setSolverMode('set')}
+              >
+                按套装配装
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={solverMode === 'stat_cap'}
+                aria-pressed={solverMode === 'stat_cap'}
+                onClick={() => setSolverMode('stat_cap')}
+              >
+                极限属性配装
+              </button>
+            </div>
+            <button type="button" className="quiet sm" aria-label="关闭智能配装" onClick={onClose}>
+              <X size={16} />
+            </button>
+          </div>
         </div>
 
+        {solverMode === 'stat_cap' ? (
+          <StatCapPanel
+            style={style}
+            onStyleChange={handleStyleChange}
+            items={items}
+            codex={codex}
+            activeDraft={activeDraft}
+            canPlanEquipment={canPlanEquipment}
+            canPlanSoulCore={canPlanSoulCore}
+            canPlanScroll={canPlanScroll}
+            onActiveBuildChange={handleStatCapSelectionChange}
+          />
+        ) : (
         <div className="bs-body">
           {/* Left Rail: Slimmed Core Controls + Templates + Collapsible Advanced */}
           <div className="bs-config">
@@ -1195,6 +1296,12 @@ export function BuildSolverDialog({
                     onChange={(v) => {
                       markEdited();
                       setMainWeaponCategory(v);
+                      const nextOpts = buildEnhancedArtOptions(
+                        items.filter((it) => it.kind === 'melee_weapon' && matchesStyle(getItemStyle(it), style)),
+                        codex?.enhanced_martial_arts,
+                        { style, weaponCategory: v },
+                      );
+                      setMainWeaponEnhancedArts((prev) => pruneEnhancedArts(prev, nextOpts));
                     }}
                   />
                   <Select
@@ -1206,6 +1313,30 @@ export function BuildSolverDialog({
                       setSubWeaponCategory(v);
                     }}
                   />
+                </div>
+                <div style={{ display: 'grid', gap: '0.45rem', marginTop: '0.45rem' }}>
+                  <EnhancedArtSelect
+                    label="主武器强化武技"
+                    value={mainWeaponEnhancedArtMode}
+                    onChange={(v) => {
+                      markEdited();
+                      setMainWeaponEnhancedArtMode(v);
+                      if (v === 'none') setMainWeaponEnhancedArts([]);
+                    }}
+                  />
+                  {mainWeaponEnhancedArtMode !== 'none' && (
+                    <MultiSelectCombobox
+                      label="指定主武器强化武技"
+                      options={mainWeaponEnhancedArtOptions}
+                      selected={mainWeaponEnhancedArts}
+                      placeholder="搜索神宝强化武技（可多选）…"
+                      emptyLabel="当前武器无匹配强化武技"
+                      onSelectedChange={(v) => {
+                        markEdited();
+                        setMainWeaponEnhancedArts(v);
+                      }}
+                    />
+                  )}
                 </div>
               </div>
             </details>
@@ -1295,7 +1426,6 @@ export function BuildSolverDialog({
                                 <span className={`bs-slot-name r-text-${Math.min(5, it.rarity)}`} title={it.name}>
                                   {it.name}
                                 </span>
-                                <CrucibleTag item={it} />
                                 <span className="bs-slot-lv">
                                   Lv.{it.level}
                                   {it.plus_value > 0 ? ` (+${it.plus_value})` : ''}
@@ -1604,12 +1734,12 @@ export function BuildSolverDialog({
                             <span className={`bs-slot-name r-text-${Math.min(5, it.rarity)}`} title={it.name}>
                               {it.name}
                             </span>
-                            <CrucibleTag item={it} />
                             <span className="bs-slot-lv">
                               Lv.{it.level}
                               {it.plus_value > 0 ? ` (+${it.plus_value})` : ''}
                             </span>
                           </div>
+                          <WeaponTraitRow item={it} />
 
                           {temperPlan && (
                             <div className="bs-temper-banner" onClick={(e) => e.stopPropagation()}>
@@ -1680,47 +1810,83 @@ export function BuildSolverDialog({
             )}
           </div>
         </div>
+        )}
 
         <footer className="bs-foot">
-          <div>
-            {canAutoFillAttrs && activeSolution ? (
-              <label className="bs-check">
-                <input
-                  type="checkbox"
-                  checked={applyAttrs}
-                  onChange={(e) => setApplyAttrs(e.target.checked)}
-                />
-                <span>
-                  应用时同步补齐所需属性（+{activeSolution.extraAttrPoints} 点 → Lv.{activeSolution.minLevelNeeded}）
-                </span>
-              </label>
-            ) : (
-              <small>
-                {activeSolution
-                  ? activeSolution.temperCount > 0
-                    ? `含 ${activeSolution.temperCount} 件待洗恩宠胚子，可先点「看洗法」核对路线；应用后仅更新当前草稿「${styleLabel}」槽位。`
-                    : `点击卡片可展开完整词条；应用后仅替换当前草稿的「${styleLabel}」装备与绘卷。`
-                  : '提示：仅已解锁的绘卷会参与恩宠件数统计。'}
-              </small>
-            )}
-          </div>
-          <div className="bs-foot-right">
-            <button type="button" onClick={onClose}>
-              关闭
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={!activeSolution || pickingPins}
-              onClick={() => {
-                if (!activeSolution) return;
-                onApply(style, activeSolution, canAutoFillAttrs && applyAttrs);
-                onClose();
-              }}
-            >
-              应用到当前草稿（{styleLabel}）
-            </button>
-          </div>
+          {solverMode === 'stat_cap' ? (
+            <>
+              <div>
+                <small>
+                  {statCapSelection.build
+                    ? `当前选中「${statCapSelection.label}」，应用后将更新当前草稿的「${styleLabel}」装备、绘卷、阳之座 2 枚魂核${statCapSelection.recommendedGuardianSpiritId ? '及推荐守护灵' : ''}。`
+                    : '当前正在查看「全游理论天花板」参考；切回「当前库存极限」或「即穿」可一键应用到草稿。'}
+                </small>
+              </div>
+              <div className="bs-foot-right">
+                <button type="button" onClick={onClose}>
+                  关闭
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={!statCapSelection.build || !onApplyStatCap}
+                  onClick={() => {
+                    if (!statCapSelection.build || !onApplyStatCap) return;
+                    onApplyStatCap(
+                      statCapSelection.style,
+                      statCapSelection.build,
+                      statCapSelection.recommendedGuardianSpiritId,
+                    );
+                    onClose();
+                  }}
+                >
+                  应用到当前草稿（{styleLabel} + 阳之座）
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div>
+                {canAutoFillAttrs && activeSolution ? (
+                  <label className="bs-check">
+                    <input
+                      type="checkbox"
+                      checked={applyAttrs}
+                      onChange={(e) => setApplyAttrs(e.target.checked)}
+                    />
+                    <span>
+                      应用时同步补齐所需属性（+{activeSolution.extraAttrPoints} 点 → Lv.{activeSolution.minLevelNeeded}）
+                    </span>
+                  </label>
+                ) : (
+                  <small>
+                    {activeSolution
+                      ? activeSolution.temperCount > 0
+                        ? `含 ${activeSolution.temperCount} 件待洗恩宠胚子，可先点「看洗法」核对路线；应用后仅更新当前草稿「${styleLabel}」槽位。`
+                        : `点击卡片可展开完整词条；应用后仅替换当前草稿的「${styleLabel}」装备与绘卷。`
+                      : '提示：仅已解锁的绘卷会参与恩宠件数统计。'}
+                  </small>
+                )}
+              </div>
+              <div className="bs-foot-right">
+                <button type="button" onClick={onClose}>
+                  关闭
+                </button>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={!activeSolution || pickingPins}
+                  onClick={() => {
+                    if (!activeSolution) return;
+                    onApply(style, activeSolution, canAutoFillAttrs && applyAttrs);
+                    onClose();
+                  }}
+                >
+                  应用到当前草稿（{styleLabel}）
+                </button>
+              </div>
+            </>
+          )}
         </footer>
       </Dialog>
 

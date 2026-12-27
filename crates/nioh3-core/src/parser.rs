@@ -125,6 +125,15 @@ pub struct InventoryItem {
     pub is_new: bool,
     pub is_favourite: bool,
     pub is_crucible: bool,
+    /// Ethereal weapon Enhanced Martial Art ID (`u16@+0x12`), resolved via `archive_03[1094]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhanced_martial_art_id: Option<u16>,
+    /// Ethereal weapon Enhanced Martial Art name (e.g. `瑞云`, `拔即斩`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhanced_martial_art_name: Option<String>,
+    /// Crucible weapon martial art name (`u16@+0x10`, e.g. `昂龙牙`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crucible_martial_art_name: Option<String>,
     pub equipped_samurai_slot: Option<String>,
     pub equipped_ninja_slot: Option<String>,
     pub equipped_onmyo_seat: Option<String>,
@@ -198,6 +207,10 @@ pub struct NativeSetItemRef {
     pub rarity: u8,
     pub rarity_name: String,
     pub is_crucible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhanced_martial_art_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crucible_martial_art_name: Option<String>,
     pub grace_or_set: Option<String>,
     pub star_count: u8,
     pub present_in: Option<ItemLocation>,
@@ -224,6 +237,10 @@ pub struct NativeEquipmentSet {
     pub soul_cores: Vec<NativeSetItemRef>,
     pub attributes: Option<[u32; 7]>,
     pub shortcuts: Option<ShortcutPages>,
+    #[serde(default)]
+    pub samurai_guardian_spirit_id: Option<u32>,
+    #[serde(default)]
+    pub ninja_guardian_spirit_id: Option<u32>,
     pub missing_count: usize,
     pub samurai_sets: Vec<ActiveSetCount>,
     pub ninja_sets: Vec<ActiveSetCount>,
@@ -292,6 +309,18 @@ pub struct SaveSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardianSpiritState {
+    pub save_id: u32,
+    pub name: String,
+    pub style: StyleKind,
+    pub level: u32,
+    pub max_level: u32,
+    pub unlocked: bool,
+    #[serde(default)]
+    pub effects_summary: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CharacterStats {
     pub level: u32,
     pub attributes: [u32; 7],
@@ -302,6 +331,15 @@ pub struct CharacterStats {
     /// Highest level reachable with current `level` + held `amrita` under `archive_03[1048]`.
     #[serde(default)]
     pub max_reachable_level: u32,
+    /// Currently equipped Samurai Guardian Spirit (`save_id` from TLV `0x3520992B`).
+    #[serde(default)]
+    pub samurai_guardian_spirit_id: Option<u32>,
+    /// Currently equipped Ninja Guardian Spirit (`save_id` from TLV `0x3520992B`).
+    #[serde(default)]
+    pub ninja_guardian_spirit_id: Option<u32>,
+    /// Guardian Spirits read from TLV `0x618D6712` (unlocked state and current levels).
+    #[serde(default)]
+    pub guardian_spirits: Vec<GuardianSpiritState>,
 }
 
 /// Save-scoped progress and unlock tables consulted by Soul Core shrine reroll
@@ -586,6 +624,88 @@ fn read_amrita(plain: &[u8], character: usize) -> Option<u64> {
     Some(u64::from_le_bytes(record[8..].try_into().ok()?))
 }
 
+fn read_guardian_spirits(
+    plain: &[u8],
+    character_base: usize,
+) -> (Option<u32>, Option<u32>, Vec<GuardianSpiritState>) {
+    let end = (character_base + 0x4000).min(plain.len());
+    let Some(region) = plain.get(character_base..end) else {
+        return (None, None, Vec::new());
+    };
+
+    // Equipped Guardian Spirits: tag 0x3520992B, payload 12 bytes, count = 2, [samurai_id, ninja_id]
+    const EQUIP_GS_HDR: [u8; 12] = [
+        0x2B, 0x99, 0x20, 0x35, 0x0C, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+    ];
+    let (samurai_gs, ninja_gs) = unique_tag_end(region, &EQUIP_GS_HDR)
+        .and_then(|rel| region.get(rel..rel + 8))
+        .map(|slice| {
+            let s = u32_le(slice, 0);
+            let n = u32_le(slice, 4);
+            (
+                crate::stat_cap_planner::guardian_spirit_by_save_id(s).map(|_| s),
+                crate::stat_cap_planner::guardian_spirit_by_save_id(n).map(|_| n),
+            )
+        })
+        .unwrap_or((None, None));
+
+    // Unlocked Guardian Spirits & levels: tag 0x618D6712, payload 8580 (4 + 128 * 67), count = 128
+    const GS_LIST_HDR: [u8; 12] = [
+        0x12, 0x67, 0x8D, 0x61, 0x84, 0x21, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00,
+    ];
+    let mut spirits = Vec::new();
+    if let Some(rel) = unique_tag_end(region, &GS_LIST_HDR) {
+        if let Some(table) = region.get(rel..rel + 128 * 67) {
+            for entry in table.chunks_exact(67) {
+                if u32_le(entry, 0) != 0x9EC7_1EC4
+                    || u32_le(entry, 4) != 4
+                    || u32_le(entry, 28) != 0x7E16_7570
+                    || u32_le(entry, 32) != 4
+                    || u32_le(entry, 40) != 0xB412_C027
+                    || u32_le(entry, 44) != 1
+                {
+                    spirits.clear();
+                    break;
+                }
+                let save_id = u32_le(entry, 8);
+                let level = u32_le(entry, 36);
+                let unlocked = entry[48] == 1;
+                if let Some(meta) = crate::stat_cap_planner::guardian_spirit_by_save_id(save_id) {
+                    let effective_lv = level.clamp(1, meta.max_level);
+                    let effects_summary = meta
+                        .effects
+                        .iter()
+                        .map(|e| {
+                            let val = crate::stat_cap_planner::scale_gs_effect_raw(
+                                e.base_raw,
+                                e.max_raw,
+                                effective_lv,
+                                meta.max_level,
+                            );
+                            format!(
+                                "{} {}",
+                                e.name,
+                                crate::stat_cap_planner::format_external_value(&e.fmt, val)
+                            )
+                        })
+                        .collect();
+                    spirits.push(GuardianSpiritState {
+                        save_id,
+                        name: meta.name.clone(),
+                        style: crate::stat_cap_planner::guardian_spirit_style_kind(&meta.style),
+                        level: effective_lv,
+                        max_level: meta.max_level,
+                        unlocked,
+                        effects_summary,
+                    });
+                }
+            }
+        }
+    }
+
+    (samurai_gs, ninja_gs, spirits)
+}
+
 fn read_character_stats(plain: &[u8]) -> Option<CharacterStats> {
     // Character arrays and battle preparations shift independently.
     let start = 0x3D0000;
@@ -616,12 +736,17 @@ fn read_character_stats(plain: &[u8]) -> Option<CharacterStats> {
     let max_reachable_level = amrita
         .map(|a| max_reachable_level(level, a))
         .unwrap_or(level);
+    let (samurai_guardian_spirit_id, ninja_guardian_spirit_id, guardian_spirits) =
+        read_guardian_spirits(plain, base);
     Some(CharacterStats {
         level,
         attributes,
         initial_attributes,
         amrita,
         max_reachable_level,
+        samurai_guardian_spirit_id,
+        ninja_guardian_spirit_id,
+        guardian_spirits,
     })
 }
 
@@ -698,9 +823,9 @@ fn looks_like_item_record(plain: &[u8], off: usize, stride: usize) -> bool {
     let mir = u16_le(plain, off + 2);
     let qty = u16_le(plain, off + 4);
     let lvl = u16_le(plain, off + 6);
-    let mlvl = u16_le(plain, off + 8);
+    let base_lvl = u16_le(plain, off + 8);
     let rar = plain[off + 0x30];
-    if mir != iid || qty != 1 || lvl == 0 || lvl > 400 || mlvl != lvl || rar > 5 {
+    if mir != iid || qty != 1 || lvl == 0 || lvl > 400 || base_lvl == 0 || base_lvl > lvl || rar > 5 {
         return false;
     }
     if stride == BAG_STRIDE {
@@ -1100,6 +1225,26 @@ fn parse_record(
         (None, None, None, None, None, None, None, None)
     };
 
+    let is_crucible = is_crucible_weapon(flags2, kind);
+    let (enhanced_martial_art_id, enhanced_martial_art_name, crucible_martial_art_name) =
+        if matches!(kind, ItemKind::MeleeWeapon | ItemKind::RangedWeapon) {
+            let enh_id = u16_le(plain, off + 0x12);
+            let enh_name = (enh_id != 0)
+                .then(|| crate::stat_cap_planner::martial_art_name(enh_id).map(str::to_string))
+                .flatten();
+            let cruc_id = u16_le(plain, off + 0x10);
+            let cruc_name = (is_crucible && cruc_id != 0)
+                .then(|| crate::stat_cap_planner::martial_art_name(cruc_id).map(str::to_string))
+                .flatten();
+            (
+                enh_name.as_ref().map(|_| enh_id),
+                enh_name,
+                cruc_name,
+            )
+        } else {
+            (None, None, None)
+        };
+
     Some(InventoryItem {
         uid,
         inv_index,
@@ -1126,7 +1271,10 @@ fn parse_record(
         locked: (flags1 & 0x04) != 0,
         is_new: (flags1 & 0x02) != 0,
         is_favourite: (flags2 & 0x02) != 0,
-        is_crucible: is_crucible_weapon(flags2, kind),
+        is_crucible,
+        enhanced_martial_art_id,
+        enhanced_martial_art_name,
+        crucible_martial_art_name,
         equipped_samurai_slot,
         equipped_ninja_slot,
         equipped_onmyo_seat: None,
@@ -1141,7 +1289,8 @@ fn parse_record(
         has_unknown_fields: item_unknown
             || eff_unknown
             || (!matches!(location, ItemLocation::Scrolls)
-                && (!(1..=400).contains(&level) || u16_le(plain, off + 8) != level)),
+                && (!(1..=400).contains(&level)
+                    || !(1..=level).contains(&u16_le(plain, off + 8)))),
         scroll_unlocked,
         scroll_remaining_attempts,
         scroll_clear_count,
@@ -1254,14 +1403,31 @@ fn parse_native_sets(
             let plus_value = u16_le(plain, off + 10);
             let rarity = plain[off + 0x30];
             let rarity_name = RARITY_NAMES.get(rarity as usize).copied().unwrap_or("未知").to_string();
-            let (iname, cat, is_crucible) = catalog
+            let (iname, cat, is_crucible, is_weapon) = catalog
                 .items
                 .get(&iid)
                 .map(|d| {
                     let marked = is_crucible_weapon(plain[off + 0x1A], d.kind);
-                    (d.name.clone(), d.category.clone(), marked)
+                    let wep = matches!(d.kind, ItemKind::MeleeWeapon | ItemKind::RangedWeapon);
+                    (d.name.clone(), d.category.clone(), marked, wep)
                 })
-                .unwrap_or_else(|| (format!("未知物品 (0x{iid:04X})"), "未知".to_string(), false));
+                .unwrap_or_else(|| (format!("未知物品 (0x{iid:04X})"), "未知".to_string(), false, false));
+            let enhanced_martial_art_name = if is_weapon {
+                let enh_id = u16_le(plain, off + 0x12);
+                (enh_id != 0)
+                    .then(|| crate::stat_cap_planner::martial_art_name(enh_id).map(str::to_string))
+                    .flatten()
+            } else {
+                None
+            };
+            let crucible_martial_art_name = if is_weapon && is_crucible {
+                let cruc_id = u16_le(plain, off + 0x10);
+                (cruc_id != 0)
+                    .then(|| crate::stat_cap_planner::martial_art_name(cruc_id).map(str::to_string))
+                    .flatten()
+            } else {
+                None
+            };
             let (effs, grace, set_n, star_count, _) = parse_effects(plain, off, catalog);
             let grace_or_set = grace.or(set_n);
             eq_effs_for_set.push((slot, effs));
@@ -1279,6 +1445,8 @@ fn parse_native_sets(
                 rarity,
                 rarity_name,
                 is_crucible,
+                enhanced_martial_art_name,
+                crucible_martial_art_name,
                 grace_or_set,
                 star_count,
                 present_in: None,
@@ -1318,6 +1486,8 @@ fn parse_native_sets(
                 rarity,
                 rarity_name,
                 is_crucible: false,
+                enhanced_martial_art_name: None,
+                crucible_martial_art_name: None,
                 grace_or_set: None,
                 star_count,
                 present_in: None,
@@ -1342,6 +1512,17 @@ fn parse_native_sets(
         } else {
             None
         };
+        let (samurai_guardian_spirit_id, ninja_guardian_spirit_id) = record
+            .and_then(|r| r.get(0x1708..0x1710))
+            .map(|gs| {
+                let s = u32_le(gs, 0);
+                let n = u32_le(gs, 4);
+                (
+                    crate::stat_cap_planner::guardian_spirit_by_save_id(s).map(|_| s),
+                    crate::stat_cap_planner::guardian_spirit_by_save_id(n).map(|_| n),
+                )
+            })
+            .unwrap_or((None, None));
         sets.push(NativeEquipmentSet {
             index: idx,
             name: display_name,
@@ -1350,6 +1531,8 @@ fn parse_native_sets(
             soul_cores: sc_refs,
             attributes: record.and_then(read_native_attributes),
             shortcuts: record.and_then(|r| read_native_shortcuts(r, catalog)),
+            samurai_guardian_spirit_id,
+            ninja_guardian_spirit_id,
             missing_count: 0,
             samurai_sets,
             ninja_sets,
@@ -1543,7 +1726,8 @@ pub fn parse_user_save(
     // intact records and preserve both identifiers.
     let record_headers_valid = items.iter().filter(|i| i.location != ItemLocation::Scrolls).all(|item| {
         let off = item.file_offset;
-        // Appearance may differ from item_id after refashioning; softer level/mlvl anomalies
+        // Appearance may differ from item_id after refashioning, and off+8 holds the item's
+        // original/base level (<= current level after soul matching). Out-of-range level values
         // mark individual items as unknown instead of disabling the entire save.
         u16_le(&plain, off + 4) == 1
             && item.rarity <= 5
@@ -1552,7 +1736,9 @@ pub fn parse_user_save(
     });
     let inventory_valid = inventory_error.is_none() && record_headers_valid;
     let checked_slots = table.and_then(|t| t.checked_slots(&plain, &native_sets));
-    let can_write_lock = inventory_valid && (first_name == Some(V302_SETS_HINT) || checked_slots.is_some());
+    let can_write_lock = inventory_valid
+        && (first_name == Some(V302_SETS_HINT)
+            || table.is_some_and(|t| t.references_valid(&plain, &native_sets)));
     let transfer_enabled = inventory_valid && anchors.storehouse_offset == Some(V302_STOREHOUSE_HINT)
         && transfer_layout_valid(&plain);
     let scroll_layout_valid = verified_v302 && anchors.scrolls_offset == Some(V302_SCROLL_HINT)
@@ -1885,8 +2071,8 @@ mod compatibility_tests {
         let table = crate::native_sets::locate_table(&plain).unwrap();
         assert!(crate::native_sets::locate_table(&plain[..end + 56]).is_none());
         let gear = V302_SETS_HINT + 57 + SET_NAME_TO_EQ_OFFSET;
-        for offset in [start + 57 + 12, end + 56, gear + 4, gear + 0x28] {
-            // Bad occupied flag, nonempty tail, skipped item, or unresolved UID.
+        for offset in [start + 57 + 12, end + 56, gear + 4] {
+            // Bad occupied flag, nonempty tail, or malformed item record must still reject native writes.
             plain[offset] ^= 1;
             let mut resolved =
                 parse_native_sets(&plain, table.first_name(), &synthetic_catalog(), true);
@@ -1894,6 +2080,24 @@ mod compatibility_tests {
             assert!(table.checked_slots(&plain, &resolved).is_none());
             plain[offset] ^= 1;
         }
+        // A sold/disassembled item inside an existing shifted Battle Prep (`missing_count > 0`)
+        // must NOT block inventory lock/unlock or native set editing.
+        plain[gear + 0x28] ^= 1;
+        patch_user_checksum(&mut plain).unwrap();
+        let with_missing = parse_user_save(&plain, "copy", &synthetic_catalog()).unwrap();
+        assert_eq!(with_missing.native_sets[0].missing_count, 1);
+        assert!(with_missing.capabilities.write_lock_enabled);
+        assert!(with_missing.capabilities.native_set_write_enabled);
+        plain[gear + 0x28] ^= 1;
+
+        // A deleted/empty slot with residual bytes after `record[..4] == [0,0,0,0]`
+        // keeps lock/unlock enabled while still blocking native set writes to dirty empty slots.
+        plain[end + 56] ^= 1;
+        patch_user_checksum(&mut plain).unwrap();
+        let dirty_empty = parse_user_save(&plain, "copy", &synthetic_catalog()).unwrap();
+        assert!(dirty_empty.capabilities.write_lock_enabled);
+        assert!(!dirty_empty.capabilities.native_set_write_enabled);
+        plain[end + 56] ^= 1;
         plain.copy_within(start + 57..start + 69, start);
         assert_eq!(crate::native_sets::locate_table(&plain), None);
         patch_user_checksum(&mut plain).unwrap();
@@ -1992,13 +2196,36 @@ mod compatibility_tests {
         )
         .unwrap();
         assert_eq!(moved.changes.len(), 1);
-        // An item whose mirrored level differs is protected individually without disabling the whole save.
-        plain[V302_BAG_HINT + 8..V302_BAG_HINT + 10].copy_from_slice(&1u16.to_le_bytes());
-        let mlvl_diff = parse(&mut plain);
+        // Soul-matched gear keeps its original drop level at +8 (1 <= base_level <= level) and stays recognized.
+        plain[V302_BAG_HINT + 8..V302_BAG_HINT + 10].copy_from_slice(&170u16.to_le_bytes());
+        let leveled = parse(&mut plain);
+        assert!(leveled.capabilities.write_lock_enabled && leveled.capabilities.transfer_enabled);
+        let leveled_item = leveled
+            .items
+            .iter()
+            .find(|it| it.file_offset == V302_BAG_HINT)
+            .unwrap();
+        assert!(!leveled_item.has_unknown_fields);
+
+        // An item whose base level at +8 is 0 or exceeds current level is protected individually without disabling the whole save.
+        plain[V302_BAG_HINT + 8..V302_BAG_HINT + 10].copy_from_slice(&0u16.to_le_bytes());
+        let mlvl_zero = parse(&mut plain);
         assert!(
-            mlvl_diff.capabilities.write_lock_enabled && mlvl_diff.capabilities.transfer_enabled
+            mlvl_zero.capabilities.write_lock_enabled && mlvl_zero.capabilities.transfer_enabled
         );
-        let bad_item = mlvl_diff
+        let bad_zero = mlvl_zero
+            .items
+            .iter()
+            .find(|it| it.file_offset == V302_BAG_HINT)
+            .unwrap();
+        assert!(bad_zero.has_unknown_fields);
+
+        plain[V302_BAG_HINT + 8..V302_BAG_HINT + 10].copy_from_slice(&196u16.to_le_bytes());
+        let mlvl_gt = parse(&mut plain);
+        assert!(
+            mlvl_gt.capabilities.write_lock_enabled && mlvl_gt.capabilities.transfer_enabled
+        );
+        let bad_item = mlvl_gt
             .items
             .iter()
             .find(|it| it.file_offset == V302_BAG_HINT)

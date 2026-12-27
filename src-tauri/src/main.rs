@@ -34,6 +34,10 @@ use nioh3_core::soul_core_planner::{
     inspect_soul_core, plan_soul_core_route, SoulCoreInspectPayload, SoulCorePlanRequest,
     SoulCorePlanResponse,
 };
+use nioh3_core::stat_cap_planner::{
+    list_stat_cap_targets, solve_stat_cap_build, StatCapRequest, StatCapResponse,
+    StatCapTargetOption,
+};
 use nioh3_core::temper_rules::TemperRules;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -98,6 +102,7 @@ struct CodexPayload {
     sets: Vec<SetBonusDef>,
     effects: Vec<EffectTemplateDef>,
     consumables: Vec<String>,
+    enhanced_martial_arts: Vec<nioh3_core::stat_cap_planner::EnhancedMartialArtDef>,
     item_count: usize,
     variant_count: usize,
 }
@@ -313,6 +318,7 @@ fn build_codex_payload(cat: &GameCatalog) -> CodexPayload {
         sets: cat.sets.clone(),
         effects,
         consumables: cat.shortcut_items.clone(),
+        enhanced_martial_arts: nioh3_core::stat_cap_planner::list_enhanced_martial_arts(),
         item_count: cat.items.len(),
         variant_count: cat.effect_variants.len(),
     }
@@ -1197,6 +1203,36 @@ fn cancel_equipment_plan(state: State<'_, AppState>) {
     }
 }
 
+#[tauri::command]
+fn list_stat_cap_targets_cmd(
+    state: State<'_, AppState>,
+) -> Result<Vec<StatCapTargetOption>, String> {
+    let catalog = load_or_resolve_catalog(&state, None)?;
+    let temper = load_or_resolve_temper_rules(&state, Feature::Equipment)
+        .or_else(|_| TemperRules::load_embedded(nioh3_core::EmbeddedBuild::LATEST).map_err(|e| e.to_string()))?;
+    let scroll = load_or_resolve_scroll_rules(&state)
+        .or_else(|_| ScrollRules::load_embedded(nioh3_core::EmbeddedBuild::LATEST).map_err(|e| e.to_string()))?;
+    Ok(list_stat_cap_targets(&catalog, &temper, &scroll))
+}
+
+#[tauri::command]
+async fn solve_stat_cap_build_cmd(
+    request: StatCapRequest,
+    state: State<'_, AppState>,
+) -> Result<StatCapResponse, String> {
+    let catalog = load_or_resolve_catalog(&state, None)?;
+    let temper = load_or_resolve_temper_rules(&state, Feature::Equipment)
+        .or_else(|_| TemperRules::load_embedded(nioh3_core::EmbeddedBuild::LATEST).map_err(|e| e.to_string()))?;
+    let scroll = load_or_resolve_scroll_rules(&state)
+        .or_else(|_| ScrollRules::load_embedded(nioh3_core::EmbeddedBuild::LATEST).map_err(|e| e.to_string()))?;
+    let snapshot = state.snapshot.lock().unwrap().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        solve_stat_cap_build(&request, snapshot.as_ref(), &catalog, &temper, &scroll)
+    })
+    .await
+    .map_err(|e| format!("极限配装计算异常中断: {e}"))?
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1230,6 +1266,8 @@ fn main() {
             inspect_equipment_planner,
             plan_equipment_grace_route_cmd,
             cancel_equipment_plan,
+            list_stat_cap_targets_cmd,
+            solve_stat_cap_build_cmd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Nioh 3 Build Planner");

@@ -24,6 +24,9 @@ import type {
   EquipmentInspectPayload,
   EquipmentGracePlanRequest,
   EquipmentGracePlanResponse,
+  StatCapRequest,
+  StatCapResponse,
+  StatCapTargetOption,
   InventoryItem,
 } from './types';
 
@@ -193,6 +196,20 @@ export async function planEquipmentGraceRoute(
 export async function cancelEquipmentPlan(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('cancel_equipment_plan');
+}
+
+export async function listStatCapTargets(): Promise<StatCapTargetOption[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<StatCapTargetOption[]>('list_stat_cap_targets_cmd');
+}
+
+export async function solveStatCapBuild(
+  request: StatCapRequest,
+): Promise<StatCapResponse> {
+  if (!isTauriRuntime()) {
+    throw new Error('单属性极限配装需要桌面端运行环境。');
+  }
+  return invoke<StatCapResponse>('solve_stat_cap_build_cmd', { request });
 }
 
 export function refreshCompatibility() {

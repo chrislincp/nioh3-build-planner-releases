@@ -14,9 +14,19 @@ import {
 import { inventoryComparator, isWorn, usePickerSort, weaponCategories } from './inventorySort';
 import { matchesStyle, type useEquipmentStyle } from './useEquipmentStyle';
 import { defaultItemSearch, itemMatcher, ItemSearchFields, useItemSearchOptions } from './ItemSearchFields';
-import { CrucibleTag, WeaponMarkSelect, matchesWeaponMark, type WeaponMark } from './WeaponMark';
+import {
+  buildEnhancedArtOptions,
+  CrucibleTag,
+  EnhancedArtSelect,
+  matchesEnhancedArt,
+  matchesWeaponMark,
+  pruneEnhancedArts,
+  WeaponMarkSelect,
+  type EnhancedArtMode,
+  type WeaponMark,
+} from './WeaponMark';
 import { ItemSummary } from './ItemSummary';
-import { Select } from './Select';
+import { MultiSelectCombobox, Select } from './Select';
 import type { CodexPayload, InventoryItem, ItemLocation } from '../types';
 
 const inventoryLocations = [
@@ -67,6 +77,8 @@ export function BuildSlotPickerDialog({
 }: BuildSlotPickerDialogProps) {
   const [pickerSearch, setPickerSearch] = useState(defaultItemSearch);
   const [pickerMark, setPickerMark] = useState<WeaponMark>('all');
+  const [pickerEnhancedArtMode, setPickerEnhancedArtMode] = useState<EnhancedArtMode>('any');
+  const [pickerEnhancedArts, setPickerEnhancedArts] = useState<string[]>([]);
   const [pickerWeapon, setPickerWeapon] = useState('all');
   const [pickerLoc, setPickerLoc] = useState<ItemLocation | 'all'>('all');
   const [pickerLockedOnly, setPickerLockedOnly] = useState(false);
@@ -79,6 +91,8 @@ export function BuildSlotPickerDialog({
     setPickerLoc('all');
     setPickerWeapon('all');
     setPickerMark('all');
+    setPickerEnhancedArtMode('any');
+    setPickerEnhancedArts([]);
     setPickerLockedOnly(false);
   };
 
@@ -95,7 +109,7 @@ export function BuildSlotPickerDialog({
 
   useEffect(() => {
     if (pickerListRef.current) pickerListRef.current.scrollTop = 0;
-  }, [sortBy, pickerSearch, pickerLoc, pickerWeapon, pickerMark, pickerLockedOnly, target]);
+  }, [sortBy, pickerSearch, pickerLoc, pickerWeapon, pickerMark, pickerEnhancedArtMode, pickerEnhancedArts, pickerLockedOnly, target]);
 
   const compatibleItems = useMemo(() => {
     if (!target) return [];
@@ -129,12 +143,27 @@ export function BuildSlotPickerDialog({
     ];
   }, [compatibleItems, target]);
 
+  const isMeleeWeaponSlot =
+    target?.kind === 'equip' && (target.slot === 'main_weapon' || target.slot === 'sub_weapon');
+
+  const pickerEnhancedArtOptions = useMemo(
+    () =>
+      isMeleeWeaponSlot && target?.kind === 'equip'
+        ? buildEnhancedArtOptions(compatibleItems, codex?.enhanced_martial_arts, {
+            style: target.style,
+            weaponCategory: pickerWeapon,
+          })
+        : [],
+    [isMeleeWeaponSlot, target, compatibleItems, codex?.enhanced_martial_arts, pickerWeapon],
+  );
+
   const pickerItems = useMemo(() => compatibleItems.filter((it) =>
     matchesWeaponMark(it, pickerMark) &&
+    (!isMeleeWeaponSlot || matchesEnhancedArt(it, pickerEnhancedArtMode, pickerEnhancedArts)) &&
     (pickerWeapon === 'all' || it.category === pickerWeapon) &&
     (pickerLoc === 'all' || it.location === pickerLoc) &&
     (!pickerLockedOnly || target?.kind === 'scroll' || it.locked),
-  ), [compatibleItems, pickerWeapon, pickerMark, pickerLoc, pickerLockedOnly, target]);
+  ), [compatibleItems, pickerWeapon, pickerMark, isMeleeWeaponSlot, pickerEnhancedArtMode, pickerEnhancedArts, pickerLoc, pickerLockedOnly, target]);
 
   const pickerOptions = useItemSearchOptions(
     pickerItems, target ? codex : null, isScrollEffectsVisible, pickerSearch.effectStarOnly,
@@ -208,6 +237,8 @@ export function BuildSlotPickerDialog({
     pickerLoc !== 'all' ||
     pickerWeapon !== 'all' ||
     pickerMark !== 'all' ||
+    pickerEnhancedArtMode !== 'any' ||
+    pickerEnhancedArts.length > 0 ||
     pickerLockedOnly,
   );
 
@@ -275,7 +306,22 @@ export function BuildSlotPickerDialog({
                   <div className={weaponOptions ? 'picker-weapon-filters' : 'picker-other-filters'}>
                     {weaponOptions && (
                       <>
-                        <Select label="武器类型" value={pickerWeapon} options={weaponOptions} onChange={setPickerWeapon} />
+                        <Select
+                          label="武器类型"
+                          value={pickerWeapon}
+                          options={weaponOptions}
+                          onChange={(nextWeapon) => {
+                            setPickerWeapon(nextWeapon);
+                            if (isMeleeWeaponSlot && target?.kind === 'equip') {
+                              const nextOpts = buildEnhancedArtOptions(
+                                compatibleItems,
+                                codex?.enhanced_martial_arts,
+                                { style: target.style, weaponCategory: nextWeapon },
+                              );
+                              setPickerEnhancedArts((prev) => pruneEnhancedArts(prev, nextOpts));
+                            }
+                          }}
+                        />
                         <WeaponMarkSelect value={pickerMark} onChange={setPickerMark} />
                       </>
                     )}
@@ -284,6 +330,34 @@ export function BuildSlotPickerDialog({
                     )}
                     <Select label="排序" placeholder="排序" value={sortBy} options={sortOptions} onChange={setSortBy} />
                   </div>
+                  {isMeleeWeaponSlot && (
+                    <div className="picker-enhanced-row">
+                      <EnhancedArtSelect
+                        value={pickerEnhancedArtMode}
+                        onChange={(mode) => {
+                          setPickerEnhancedArtMode(mode);
+                          if (mode === 'none') setPickerEnhancedArts([]);
+                        }}
+                      />
+                      <MultiSelectCombobox
+                        label="指定强化武技"
+                        options={pickerEnhancedArtOptions}
+                        selected={pickerEnhancedArts}
+                        placeholder={
+                          pickerEnhancedArtMode === 'none'
+                            ? '已选「无强化武技」'
+                            : '搜索神宝强化武技（如 瑞云、拔即斩…）'
+                        }
+                        emptyLabel="当前武器无匹配强化武技"
+                        onSelectedChange={(next) => {
+                          if (pickerEnhancedArtMode === 'none' && next.length > 0) {
+                            setPickerEnhancedArtMode('has');
+                          }
+                          setPickerEnhancedArts(next);
+                        }}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <div className="picker-meta-bar">

@@ -28,6 +28,7 @@ import type {
 
 interface ScrollPlannerDialogProps {
   item: InventoryItem;
+  initialTargetPrefixes?: readonly number[];
   onClose: () => void;
 }
 
@@ -128,7 +129,7 @@ function optionsConflict(a: ScrollPoolOption, b: ScrollPoolOption): boolean {
   return ((a.conflict_lo & b.conflict_lo) !== 0) || ((a.conflict_hi & b.conflict_hi) !== 0);
 }
 
-export const ScrollPlannerDialog = ({ item, onClose }: ScrollPlannerDialogProps) => {
+export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: ScrollPlannerDialogProps) => {
   const dialog = useRef<HTMLDialogElement>(null);
   const [inspect, setInspect] = useState<ScrollInspectPayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -164,6 +165,19 @@ export const ScrollPlannerDialog = ({ item, onClose }: ScrollPlannerDialogProps)
           .filter((s) => s.is_grace || s.effect_id === UNFINISHED_MASTERPIECE_EID)
           .map((s) => s.slot);
         setProtectedSlots(defaultProtected);
+        if (initialTargetPrefixes && initialTargetPrefixes.length > 0) {
+          const prefSet = new Set(initialTargetPrefixes);
+          const prefill = payload.eligible_targets.find((opt) => prefSet.has(opt.prefix));
+          if (prefill) {
+            setTargets([
+              {
+                prefix: prefill.prefix,
+                min_raw_value: null,
+                require_star: prefill.is_star,
+              },
+            ]);
+          }
+        }
       })
       .catch((err) => {
         if (!alive) return;

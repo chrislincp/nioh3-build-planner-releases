@@ -51,10 +51,12 @@ import {
   type nativeCapacity,
   draftItemKey,
   itemIdentity,
-  loadBuildLibrary,
+  clearLegacyBuilds,
+  loadSavedBuildLibrary,
   importableBuilds,
   planStatus,
   saveBuildLibrary,
+  savedOnlyLibrary,
   suggestCopyName,
   type BuildLibrary,
   type BuildPlan,
@@ -70,12 +72,13 @@ import { aggregateBuildEffects } from '../storage/buildEffects';
 import { BuildEffectsDialog } from './BuildEffectsDialog';
 import { EquipmentEffectsDialog } from './EquipmentEffectsDialog';
 import { matchesStyle, useEquipmentStyle } from './useEquipmentStyle';
-import { CrucibleTag } from './WeaponMark';
+import { WeaponTraitRow } from './WeaponMark';
 import { ItemSummary } from './ItemSummary';
-import { SearchableCombobox, type SelectOption } from './Select';
+import { SearchableCombobox, Select, type SelectOption } from './Select';
 import type {
   CharacterStats,
   CodexPayload,
+  GuardianSpiritState,
   InventoryItem,
   NativeEquipmentSet,
   NativeEdit,
@@ -87,6 +90,8 @@ type EditorTab = 'samurai' | 'ninja' | 'soul_cores' | 'shortcuts' | 'attributes'
 
 interface BuildWorkshopViewProps {
   saveScope?: string;
+  sessionLibrary?: BuildLibrary | null;
+  onSessionLibraryChange?: (library: BuildLibrary) => void;
   capacity: ReturnType<typeof nativeCapacity>;
   onPendingDraftChange: (pending: boolean) => void;
   items: InventoryItem[];
@@ -109,7 +114,7 @@ interface BuildWorkshopViewProps {
 }
 
 export function BuildWorkshopView({
-  saveScope, capacity,
+  saveScope, sessionLibrary, onSessionLibraryChange, capacity,
   onPendingDraftChange,
   items,
   nativeSets,
@@ -129,7 +134,8 @@ export function BuildWorkshopView({
     ? Math.max(character.level, character.max_reachable_level ?? character.level)
     : null;
   const [library, setLibrary] = useState<BuildLibrary | null>(() => {
-    const loaded = loadBuildLibrary(saveScope);
+    if (sessionLibrary) return sessionLibrary;
+    const loaded = loadSavedBuildLibrary(saveScope);
     if (!loaded || loaded.plans.length) return loaded;
     const draft = createEmptyDraft('我的第一套配装');
     if (character) {
@@ -138,8 +144,12 @@ export function BuildWorkshopView({
     }
     return { plans: [{ draft, saved: null }], activeId: draft.id };
   });
+  const [legacyCleared, setLegacyCleared] = useState(false);
   const plans = library?.plans ?? [];
-  const importable = useMemo(() => saveScope ? importableBuilds(plans) : [], [saveScope, plans]);
+  const importable = useMemo(
+    () => (saveScope && !legacyCleared ? importableBuilds(plans) : []),
+    [saveScope, plans, legacyCleared],
+  );
   const activePlan = plans.find(({ draft }) => draft.id === library?.activeId) ?? plans[0];
   const activeDraftId = activePlan?.draft.id;
   const status = activePlan && planStatus(activePlan);
@@ -195,12 +205,22 @@ export function BuildWorkshopView({
   const inspectedItem = typeof inspectedKey === 'string' ? scrollByKey.get(inspectedKey)
     : inspectedKey === null ? undefined : itemByUid.get(inspectedKey);
 
-  // 编辑时即使磁盘写入失败也保留输入。保存、恢复和删除成功后才替换当前版本。
-  const persist = (next: BuildLibrary, keepEdits = false) => {
-    const ok = saveBuildLibrary(next, saveScope);
+  // 未保存草稿仅存于当前会话内存（切换页面保留，刷新/关闭存档或关闭工具不保留）。
+  const updateSession = (next: BuildLibrary) => {
+    setLibrary(next);
+    onSessionLibraryChange?.(next);
+    onPendingDraftChange(next.plans.some(plan => planStatus(plan) !== '已保存'));
+  };
+
+  // 仅在点击「保存方案 / 另存为 / 删除已保存方案 / 导入旧方案」时把已保存方案写入 localStorage。
+  const persistSaved = (next: BuildLibrary) => {
+    const ok = saveBuildLibrary(savedOnlyLibrary(next), saveScope);
     setSaveFailed(!ok);
     onPendingDraftChange(!ok || next.plans.some(plan => planStatus(plan) !== '已保存'));
-    if (ok || keepEdits) setLibrary(next);
+    if (ok) {
+      setLibrary(next);
+      onSessionLibraryChange?.(next);
+    }
     return ok;
   };
 
@@ -212,11 +232,11 @@ export function BuildWorkshopView({
     if (selected) {
       draft.identities = { ...draft.identities, [draftItemKey(selected)]: itemIdentity(selected) };
     }
-    persist({ plans: replaceActive({ ...activePlan, draft }), activeId: draft.id }, true);
+    updateSession({ plans: replaceActive({ ...activePlan, draft }), activeId: draft.id });
   };
 
   const addTemporary = (draft: BuildDraft) => {
-    persist({ plans: [{ draft, saved: null }, ...plans], activeId: draft.id }, true);
+    updateSession({ plans: [{ draft, saved: null }, ...plans], activeId: draft.id });
     setMode('draft');
   };
 
@@ -262,6 +282,87 @@ export function BuildWorkshopView({
     setEditorTab(targetStyle);
   };
 
+  const handleApplyStatCapBuild = (
+    targetStyle: SolverStyle,
+    build: import('../types').StatCapBuildResult,
+    recommendedGuardianSpiritId?: number | null,
+  ) => {
+    const allItemsByUid = new Map<number, InventoryItem>();
+    const allScrollsByKey = new Map<string, InventoryItem>();
+    for (const it of items) {
+      if (it.kind === 'scroll') allScrollsByKey.set(scrollStableKey(it), it);
+      else allItemsByUid.set(it.uid, it);
+    }
+    const mapEquipSlotKey = (key: string): EquipSlotKey | null => {
+      switch (key) {
+        case 'main_weapon':
+        case 'sub_weapon':
+        case 'ranged':
+        case 'head':
+        case 'arms':
+        case 'legs':
+        case 'feet':
+          return key;
+        case 'body':
+        case 'chest':
+          return 'chest';
+        case 'accessory_1':
+        case 'acc_1':
+          return 'acc_1';
+        case 'accessory_2':
+        case 'acc_2':
+          return 'acc_2';
+        default:
+          return null;
+      }
+    };
+    const gsList = character?.guardian_spirits ?? [];
+    const canApplyGs =
+      recommendedGuardianSpiritId != null &&
+      (gsList.length === 0 ||
+        gsList.some((g) => g.save_id === recommendedGuardianSpiritId && g.unlocked));
+    updateActiveDraft((d) => {
+      const nextStyle: Partial<Record<EquipSlotKey, number>> = {};
+      const nextSoulCores = { ...d.soulCores };
+      const nextIdentities = { ...d.identities };
+      let scrollKey: string | null =
+        d[targetStyle === 'samurai' ? 'samuraiScrollKey' : 'ninjaScrollKey'];
+      for (const slot of build.slots) {
+        if (slot.slot_key === 'scroll') {
+          const sc = slot.scroll_stable_key ? allScrollsByKey.get(slot.scroll_stable_key) : undefined;
+          scrollKey = sc ? scrollStableKey(sc) : null;
+          if (sc) nextIdentities[draftItemKey(sc)] = itemIdentity(sc);
+          continue;
+        }
+        if (slot.slot_key === 'yang_1' || slot.slot_key === 'yang_2') {
+          const core = slot.item_uid != null ? allItemsByUid.get(slot.item_uid) : undefined;
+          if (core) {
+            nextSoulCores[slot.slot_key] = core.uid;
+            nextIdentities[draftItemKey(core)] = itemIdentity(core);
+          }
+          continue;
+        }
+        const mappedKey = mapEquipSlotKey(slot.slot_key);
+        const eq = mappedKey && slot.item_uid != null ? allItemsByUid.get(slot.item_uid) : undefined;
+        if (mappedKey && eq) {
+          nextStyle[mappedKey] = eq.uid;
+          nextIdentities[draftItemKey(eq)] = itemIdentity(eq);
+        }
+      }
+      const gsField = targetStyle === 'samurai' ? 'samuraiGuardianSpiritId' : 'ninjaGuardianSpiritId';
+      return {
+        ...d,
+        [targetStyle]: nextStyle,
+        [targetStyle === 'samurai' ? 'samuraiScrollKey' : 'ninjaScrollKey']: scrollKey,
+        ...(canApplyGs ? { [gsField]: recommendedGuardianSpiritId } : {}),
+        soulCores: nextSoulCores,
+        identities: nextIdentities,
+      };
+    });
+    setMode('draft');
+    setEditorTab(targetStyle);
+  };
+
   const handleNewEmptyDraft = () => {
     const draft = createEmptyDraft(`配装方案 ${plans.length + 1}`);
     if (character && maxCharLevel != null) {
@@ -277,6 +378,8 @@ export function BuildWorkshopView({
     if (character && maxCharLevel != null) {
       draft.attributes = defaultAttributes(character.attributes);
       draft.levelLimit = maxCharLevel;
+      draft.samuraiGuardianSpiritId = character.samurai_guardian_spirit_id ?? null;
+      draft.ninjaGuardianSpiritId = character.ninja_guardian_spirit_id ?? null;
     }
     addTemporary(draft);
   };
@@ -289,14 +392,17 @@ export function BuildWorkshopView({
   };
 
   const handleDeleteDraft = (id: string) => {
+    const target = plans.find(({ draft }) => draft.id === id);
     const rest = plans.filter(({ draft }) => draft.id !== id);
     if (!rest.length) rest.push({ draft: createEmptyDraft('我的配装方案'), saved: null });
-    persist({ plans: rest, activeId: activeDraftId === id ? rest[0].draft.id : activeDraftId });
+    const next = { plans: rest, activeId: activeDraftId === id ? rest[0].draft.id : activeDraftId };
+    if (target?.saved) persistSaved(next);
+    else updateSession(next);
   };
 
   const savePlan = () => {
     const saved = { ...activeDraft, levelLimit: maxCharLevel ?? activeDraft.levelLimit };
-    persist({ plans: replaceActive({ draft: saved, saved }), activeId: saved.id });
+    persistSaved({ plans: replaceActive({ draft: saved, saved }), activeId: saved.id });
   };
 
   const finishPlanDialog = (name: string) => {
@@ -309,11 +415,15 @@ export function BuildWorkshopView({
       if (maxCharLevel != null) copy.levelLimit = maxCharLevel;
       next.unshift({ draft: copy, saved: copy });
       activeId = copy.id;
+      if (persistSaved({ plans: next, activeId })) {
+        setPlanDialog(null);
+        setLimitError('');
+      }
+      return;
     }
-    if (persist({ plans: next, activeId })) {
-      setPlanDialog(null);
-      setLimitError('');
-    }
+    updateSession({ plans: next, activeId });
+    setPlanDialog(null);
+    setLimitError('');
   };
 
   // Resolve equipped items for active draft
@@ -645,7 +755,6 @@ export function BuildWorkshopView({
           <>
             <div className="item-name-group" style={{ opacity: inactive ? 0.65 : 1 }}>
               <span title={item.name} className={`item-name r-text-${Math.min(5, item.rarity)}`}>{item.name}</span>
-              <CrucibleTag item={item} />
               {unrevealedScroll && (
                 <button
                   type="button"
@@ -677,6 +786,7 @@ export function BuildWorkshopView({
                 </span>
               )}
             </div>
+            <WeaponTraitRow item={item} />
             <ItemSummary
               variant="slot"
               soulSlot={soulSlot}
@@ -812,6 +922,8 @@ export function BuildWorkshopView({
       }),
       attributes: NIOH3_ATTRIBUTES.map(({ key }) => activeDraft.attributes[key]),
       shortcuts: activeDraft.shortcuts.map((page) => [...page]),
+      samurai_guardian_spirit_id: activeDraft.samuraiGuardianSpiritId ?? null,
+      ninja_guardian_spirit_id: activeDraft.ninjaGuardianSpiritId ?? null,
     };
   };
 
@@ -844,7 +956,7 @@ export function BuildWorkshopView({
         {mode === 'draft' && activeDraft && (
           <div className="draft-save">
             <span role="status" className={status === '已保存' ? undefined : 'draft-pending'}
-              title={saveFailed ? '本地保存失败' : status === '已保存' ? '已保存到本地' : '草稿自动保留在本地，点击「保存方案」确认本次修改'}>
+              title={saveFailed ? '本地保存失败' : status === '已保存' ? '已保存到本地方案' : '未保存草稿仅本次会话有效，刷新/关闭存档后不保留；点击「保存方案」写入本地方案'}>
               {status}
             </span>
             {status === '未保存修改' && (
@@ -876,10 +988,15 @@ export function BuildWorkshopView({
 
       {importable.length > 0 && (
         <div className="import-banner">
-          <span>旧版或离线方案会保留原件，导入后请重新选择装备、魂核和绘卷。</span>
-          <button type="button" className="sm" onClick={() => {
-            if (persist({ plans: [...importable, ...plans], activeId: importable[0].draft.id })) setMode('draft');
-          }}>导入到当前存档 ({importable.length})</button>
+          <span>检测到 {importable.length} 套旧版或离线保存的方案，可导入当前角色或直接清理旧记录。</span>
+          <div style={{ display: 'flex', gap: '0.4rem', flexShrink: 0 }}>
+            <button type="button" className="sm" onClick={() => {
+              if (persistSaved({ plans: [...importable, ...plans], activeId: importable[0].draft.id })) setMode('draft');
+            }}>导入到本地方案 ({importable.length})</button>
+            <button type="button" className="quiet sm" onClick={() => {
+              if (clearLegacyBuilds()) setLegacyCleared(true);
+            }}>清理旧记录</button>
+          </div>
         </div>
       )}
       {saveFailed && !planDialog && (
@@ -957,7 +1074,7 @@ export function BuildWorkshopView({
                       data-enabled={isSel ? 'true' : undefined}
                       style={{ cursor: 'pointer' }}
                       onClick={() => {
-                        if (d.id !== activeDraftId) persist({ plans, activeId: d.id }, true);
+                        if (d.id !== activeDraftId) updateSession({ plans, activeId: d.id });
                         setMode('draft');
                       }}
                     >
@@ -1085,6 +1202,7 @@ export function BuildWorkshopView({
         {mode === 'native' && activeNative ? (
           <NativeSetPreview
             nativeSet={activeNative}
+            guardianSpirits={character?.guardian_spirits}
             markedDelete={stagedDeleteNativeSetIndices.has(activeNative.index)}
             nativeWritable={nativeWritable}
             reserved={reserved.has(activeNative.index)}
@@ -1206,6 +1324,78 @@ export function BuildWorkshopView({
                         ),
                     )}
                   </div>
+
+                  {/* Guardian Spirit Selector (from live save unlocked spirits) */}
+                  {(character?.guardian_spirits?.length ?? 0) > 0 && (() => {
+                    const allGs: GuardianSpiritState[] = character?.guardian_spirits ?? [];
+                    const styleGs = allGs.filter(
+                      (g) => g.unlocked && (g.style === editorTab || g.style === 'shared'),
+                    );
+                    const gsField =
+                      editorTab === 'samurai' ? 'samuraiGuardianSpiritId' : 'ninjaGuardianSpiritId';
+                    const currentGsId = activeDraft[gsField] ?? null;
+                    const currentGs =
+                      currentGsId != null ? allGs.find((g) => g.save_id === currentGsId) ?? null : null;
+                    const gsOptions: SelectOption<string>[] = [
+                      { value: '', label: '跟随基底 / 不修改守护灵' },
+                      ...styleGs.map((g) => ({
+                        value: String(g.save_id),
+                        label: `${g.name} · Lv.${g.level}/${g.max_level}`,
+                      })),
+                    ];
+                    return (
+                      <div style={{ gridColumn: '1 / -1' }} className="build-slot-card">
+                        <div className="build-slot-head" style={{ marginBottom: 6 }}>
+                          <div className="build-slot-meta">
+                            <span className="build-slot-label">
+                              {editorTab === 'samurai' ? '武士守护灵' : '忍者守护灵'}
+                            </span>
+                            {currentGs && (
+                              <span className="tag" data-tone="accent">
+                                Lv.{currentGs.level}/{currentGs.max_level}
+                              </span>
+                            )}
+                          </div>
+                          {currentGsId != null && (
+                            <button
+                              type="button"
+                              className="quiet danger-quiet sm"
+                              onClick={() => updateActiveDraft((d) => ({ ...d, [gsField]: null }))}
+                            >
+                              <X size={12} />
+                            </button>
+                          )}
+                        </div>
+                        <Select
+                          label=""
+                          value={currentGsId != null ? String(currentGsId) : ''}
+                          options={gsOptions}
+                          onChange={(val) =>
+                            updateActiveDraft((d) => ({
+                              ...d,
+                              [gsField]: val ? Number(val) : null,
+                            }))
+                          }
+                        />
+                        {currentGs?.effects_summary && currentGs.effects_summary.length > 0 && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              flexWrap: 'wrap',
+                              gap: '4px 10px',
+                              marginTop: 6,
+                              fontSize: '0.75rem',
+                              color: 'var(--muted)',
+                            }}
+                          >
+                            {currentGs.effects_summary.map((eff, idx) => (
+                              <span key={idx}>{eff}</span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 
@@ -1653,8 +1843,11 @@ export function BuildWorkshopView({
           scrollByKey={scrollByKey}
           maxCharLevel={maxCharLevel}
           canPlanEquipment={canPlan('equipment')}
+          canPlanSoulCore={canPlan('soul_core')}
+          canPlanScroll={canPlan('scroll')}
           getItemStyle={getItemStyle}
           onApply={handleApplySolverSolution}
+          onApplyStatCap={handleApplyStatCapBuild}
           onClose={() => setSolverOpen(false)}
         />
       )}

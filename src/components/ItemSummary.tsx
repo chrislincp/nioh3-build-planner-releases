@@ -1,6 +1,7 @@
 import type { SoulCoreSlotKey } from '../storage/builds';
 import { effectDisplayName, setDisplayName } from '../storage/setNames';
 import { soulReferenceNote, soulTalismanLabels } from '../storage/soulCores';
+import { CrucibleTag } from './WeaponMark';
 import type { InventoryItem, StyleKind } from '../types';
 
 const styleLabels = { samurai: '武士', ninja: '忍者', shared: '通用' };
@@ -57,8 +58,10 @@ export const ItemSummary = ({ item, visible, styleKind, onInspect, variant, soul
   const grace = visible ? item.grace_name : effects.find((effect) => effect.is_grace)?.name;
   const setName = visible ? item.set_name : effects.find((effect) => effect.is_set_bonus && !effect.is_grace)?.name;
   const set = setName && setDisplayName(setName, item.rarity === 5);
+  const hasWeaponTraits = variant === 'warehouse' && Boolean(item.is_crucible || item.enhanced_martial_art_name);
   const hasMetaRow = Boolean(
     (equipment && styleKind !== undefined) ||
+    hasWeaponTraits ||
     charms.length > 0 ||
     grace ||
     set ||
@@ -74,6 +77,7 @@ export const ItemSummary = ({ item, visible, styleKind, onInspect, variant, soul
           {equipment && styleKind !== undefined && (
             <span className="item-style-text">{styleKind ? styleLabels[styleKind] : '职业未识别'}</span>
           )}
+          {hasWeaponTraits && <CrucibleTag item={item} />}
           {charms}
           {grace && <span className="affix-grace" title={grace}>◆ {grace}</span>}
           {set && <span className="affix-set" title={set}>◇ {set}</span>}

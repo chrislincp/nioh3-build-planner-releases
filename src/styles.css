@@ -322,7 +322,7 @@ code {
   font-variant-numeric: tabular-nums;
 }
 
-input:not([type='checkbox']),
+input:not([type='checkbox'], [type='radio']),
 select {
   border: 1px solid var(--line-strong);
   border-radius: 8px;
@@ -337,12 +337,12 @@ select {
     box-shadow 0.15s ease;
 }
 
-input:not([type='checkbox']):hover,
+input:not([type='checkbox'], [type='radio']):hover,
 select:hover:enabled {
   border-color: var(--accent);
 }
 
-input:not([type='checkbox']):focus,
+input:not([type='checkbox'], [type='radio']):focus,
 select:focus {
   outline: none;
   border-color: var(--accent);
@@ -807,6 +807,11 @@ dialog.update-dialog { font-size: 0.9rem; line-height: 1.6; }
   color: var(--error-ink);
   border-color: var(--error-border);
   background: var(--error-soft);
+}
+.tag[data-tone='ethereal'] {
+  color: var(--rarity-5);
+  border-color: color-mix(in srgb, var(--rarity-5) 38%, transparent);
+  background: color-mix(in srgb, var(--rarity-5) 12%, transparent);
 }
 .tag[data-tone='muted'] {
   color: var(--muted);
@@ -1298,6 +1303,14 @@ main.stage-main {
   gap: 0.42rem;
   min-width: 0;
   flex-wrap: wrap;
+}
+
+.weapon-trait-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.14rem;
 }
 
 .item-name {
@@ -3144,6 +3157,14 @@ dialog.build-effects-dialog {
   min-height: 2.2rem;
 }
 
+.picker-enhanced-row {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.55rem;
+  align-items: end;
+}
+
 @media (min-width: 760px) {
   .picker-toolbar {
     grid-template-columns: repeat(2, minmax(0, 1fr)) 10rem;
@@ -3152,6 +3173,14 @@ dialog.build-effects-dialog {
   .picker-weapon-filters {
     grid-column: span 2;
     grid-template-columns: 1.2fr 1fr 1.15fr 1fr;
+  }
+
+  .picker-enhanced-row {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: 11rem minmax(0, 1fr);
+    gap: 0.55rem;
+    align-items: end;
   }
 
   .picker-weapon-filters .dropdown-select {

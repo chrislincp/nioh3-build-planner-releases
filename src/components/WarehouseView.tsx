@@ -22,7 +22,13 @@ import {
   type LockFilterMode, type ScrollUnlockFilterMode, type StarFilterMode, type WarehouseFilters, type WarehouseTemplate,
 } from './warehouseFilters';
 import { Dialog } from './Dialog';
-import { CrucibleTag, WeaponMarkSelect } from './WeaponMark';
+import {
+  buildEnhancedArtOptions,
+  EnhancedArtSelect,
+  pruneEnhancedArts,
+  WeaponMarkSelect,
+  WeaponTraitRow,
+} from './WeaponMark';
 import { ItemSummary } from './ItemSummary';
 import { soulReferenceNote, soulTalismanLabels } from '../storage/soulCores';
 import { CompareDialog } from './CompareDialog';
@@ -31,7 +37,7 @@ import { SoulCorePlannerDialog } from './SoulCorePlannerDialog';
 import { EquipmentPlannerDialog } from './EquipmentPlannerDialog';
 import { defaultItemSearch, ItemSearchFields, useItemSearchOptions } from './ItemSearchFields';
 import { SaveTemplateDialog } from './SaveTemplateDialog';
-import { Select, type SelectOption } from './Select';
+import { MultiSelectCombobox, Select, type SelectOption } from './Select';
 import { inventoryComparator, isWorn, inventorySortConfig, weaponCategories } from './inventorySort';
 import { weightLabel } from '../data/armorWeights';
 import { useEquipmentStyle } from './useEquipmentStyle';
@@ -69,6 +75,12 @@ interface WarehouseViewProps {
   stagedLocks: Record<number, StagedLock>;
   onQuickCleanup: () => void;
   externalGraceFilter?: { name: string; token: number } | null;
+  externalEnhancedArtFilter?: {
+    weaponCategory: string;
+    style: 'samurai' | 'ninja';
+    artName: string;
+    token: number;
+  } | null;
   onStageLocks: (targets: InventoryItem[], setLocked: boolean, bulk?: boolean) => void;
   onStageTransfers: (targets: InventoryItem[], direction: TransferDirection) => void;
 }
@@ -112,6 +124,7 @@ export function WarehouseView({
   stagedLocks,
   onQuickCleanup,
   externalGraceFilter,
+  externalEnhancedArtFilter,
   onStageLocks,
   onStageTransfers,
 }: WarehouseViewProps) {
@@ -120,6 +133,8 @@ export function WarehouseView({
     search, categoryFilter, weaponMark, styleFilter, minRarity, minPlus,
     starFilter, lockFilter, scrollUnlockFilter, locationTab,
   } = currentFilters;
+  const enhancedArtMode = currentFilters.enhancedArtMode ?? 'any';
+  const enhancedArts = currentFilters.enhancedArts ?? [];
   const showLocationTabs = scope === 'equipment' || scope === 'soul_cores';
   const [compactFiltersOpen, setCompactFiltersOpen] = useState(false);
   const { sortBy, options: sortOptions, hint: sortHint } = inventorySortConfig(scope === 'equipment', currentFilters.sortBy);
@@ -204,6 +219,31 @@ export function WarehouseView({
     });
   }, [externalGraceFilter, items]);
 
+  const appliedEnhArtTokenRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!externalEnhancedArtFilter || externalEnhancedArtFilter.token === appliedEnhArtTokenRef.current) return;
+    appliedEnhArtTokenRef.current = externalEnhancedArtFilter.token;
+    const { weaponCategory, style: artStyle, artName } = externalEnhancedArtFilter;
+    const matchesTarget = (it: InventoryItem) =>
+      it.kind === 'melee_weapon' &&
+      it.category === weaponCategory &&
+      it.enhanced_martial_art_name === artName &&
+      (!it.style_hint || it.style_hint === 'shared' || it.style_hint === artStyle);
+    const hasBag = items.some((it) => it.location === 'backpack' && matchesTarget(it));
+    const hasStore = items.some((it) => it.location === 'storehouse' && matchesTarget(it));
+    setSelectedTemplateId(null);
+    setCheckedKeys([]);
+    setSelectedKey(null);
+    setCurrentFilters({
+      ...defaultWarehouseFilters,
+      categoryFilter: weaponCategory,
+      styleFilter: artStyle,
+      enhancedArtMode: 'has',
+      enhancedArts: [artName],
+      locationTab: !hasBag && hasStore ? 'storehouse' : 'backpack',
+    });
+  }, [externalEnhancedArtFilter, items]);
+
   const getLedgerEntry = (uid: number) => ledger?.entries?.[String(uid)] ?? null;
 
   const setDefByName = useMemo(() => {
@@ -280,6 +320,22 @@ export function WarehouseView({
     part === 'all' || part === 'melee_weapon' || part === 'ranged_weapon' ||
     scopedItems.some((item) => item.category === part && (item.kind === 'melee_weapon' || item.kind === 'ranged_weapon'));
 
+  const acceptsEnhancedArt = (part: string) =>
+    part === 'all' || part === 'melee_weapon' ||
+    scopedItems.some((item) => item.category === part && item.kind === 'melee_weapon') ||
+    (codex?.enhanced_martial_arts ?? []).some((a) => a.weapon_category === part);
+
+  const warehouseEnhancedArtOptions = useMemo(
+    () =>
+      scope === 'equipment' && acceptsEnhancedArt(categoryFilter)
+        ? buildEnhancedArtOptions(scopedItems, codex?.enhanced_martial_arts, {
+            style: styleFilter,
+            weaponCategory: categoryFilter,
+          })
+        : [],
+    [scope, scopedItems, codex?.enhanced_martial_arts, styleFilter, categoryFilter],
+  );
+
   const getItemStyle = useEquipmentStyle(items, nativeSets);
 
   const maxVisibleStars = useMemo(
@@ -306,6 +362,7 @@ export function WarehouseView({
     currentFilters.search.selectedGraces.length ||
     currentFilters.search.selectedEffects.length ||
     categoryFilter !== 'all' || styleFilter !== 'all' || weaponMark !== 'all' ||
+    enhancedArtMode !== 'any' || enhancedArts.length > 0 ||
     minRarity > 0 || minPlus > 0 || starFilter !== 'any' || lockFilter !== 'all' || scrollUnlockFilter !== 'all',
   );
   const hasActiveFilters = selectedTemplateId || hasCriteria || sortBy !== 'rarity' ||
@@ -671,7 +728,16 @@ export function WarehouseView({
                     { value: 'samurai', label: '武士' },
                     { value: 'ninja', label: '忍者' },
                   ]}
-                  onChange={(styleFilter) => updateFilters({ styleFilter })}
+                  onChange={(nextStyle) => {
+                    const nextOpts = buildEnhancedArtOptions(scopedItems, codex?.enhanced_martial_arts, {
+                      style: nextStyle,
+                      weaponCategory: categoryFilter,
+                    });
+                    updateFilters({
+                      styleFilter: nextStyle,
+                      enhancedArts: pruneEnhancedArts(enhancedArts, nextOpts),
+                    });
+                  }}
                 />
               )}
               <Select
@@ -680,10 +746,21 @@ export function WarehouseView({
                 options={categoryOptions}
                 searchable
                 searchPlaceholder="筛选部位…"
-                onChange={(categoryFilter) => updateFilters({
-                  categoryFilter,
-                  weaponMark: acceptsWeaponMark(categoryFilter) ? weaponMark : 'all',
-                })}
+                onChange={(nextCat) => {
+                  const canEnh = acceptsEnhancedArt(nextCat);
+                  const nextOpts = canEnh
+                    ? buildEnhancedArtOptions(scopedItems, codex?.enhanced_martial_arts, {
+                        style: styleFilter,
+                        weaponCategory: nextCat,
+                      })
+                    : [];
+                  updateFilters({
+                    categoryFilter: nextCat,
+                    weaponMark: acceptsWeaponMark(nextCat) ? weaponMark : 'all',
+                    enhancedArtMode: canEnh ? enhancedArtMode : 'any',
+                    enhancedArts: canEnh ? pruneEnhancedArts(enhancedArts, nextOpts) : [],
+                  });
+                }}
               />
 
               {scope === 'equipment' && (
@@ -692,6 +769,28 @@ export function WarehouseView({
                   disabled={!acceptsWeaponMark(categoryFilter)}
                   onChange={(weaponMark) => updateFilters({ weaponMark })}
                 />
+              )}
+              {scope === 'equipment' && (
+                <EnhancedArtSelect
+                  value={enhancedArtMode}
+                  disabled={!acceptsEnhancedArt(categoryFilter)}
+                  onChange={(nextMode) => updateFilters({
+                    enhancedArtMode: nextMode,
+                    enhancedArts: nextMode === 'none' ? [] : enhancedArts,
+                  })}
+                />
+              )}
+              {scope === 'equipment' && acceptsEnhancedArt(categoryFilter) && enhancedArtMode !== 'none' && (
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <MultiSelectCombobox
+                    label="指定强化武技"
+                    options={warehouseEnhancedArtOptions}
+                    selected={enhancedArts}
+                    placeholder="搜索神宝强化武技（如 瑞云、拔即斩…）"
+                    emptyLabel="当前武器无匹配强化武技"
+                    onSelectedChange={(nextArts) => updateFilters({ enhancedArts: nextArts })}
+                  />
+                </div>
               )}
               <Select
                 label="最低品质"
@@ -1008,7 +1107,6 @@ export function WarehouseView({
                                 )
                               )}
                               <span className={`item-name r-text-${Math.min(5, it.rarity)}`}>{it.name}</span>
-                              <CrucibleTag item={it} />
                               {unrevealedScroll && (
                                 <button
                                   type="button"
@@ -1109,7 +1207,7 @@ export function WarehouseView({
                   <div className={`r-text-${Math.min(5, selectedItem.rarity)}`} style={{ fontSize: '1.08rem', fontWeight: 700 }}>
                     {selectedItem.name}
                   </div>
-                  <CrucibleTag item={selectedItem} />
+                  <WeaponTraitRow item={selectedItem} />
                   {isScrollUnrevealed(selectedItem) && (() => {
                     const vis = isScrollEffectsVisible(selectedItem);
                     return (

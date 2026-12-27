@@ -15,6 +15,7 @@ const NAME_SIZE: usize = 64;
 pub const NAME_MAX_UNITS: usize = NAME_SIZE / 2;
 const IDS: usize = 0x1688;
 const COUNTS: usize = 0x16c8;
+const GUARDIAN_SPIRITS: usize = 0x1708;
 const STATS: usize = 0x1ed0;
 
 const TABLE_HEADER: [u8; 12] = [
@@ -29,8 +30,8 @@ pub(crate) struct NativeTable {
 }
 
 pub(crate) fn locate_table(plain: &[u8]) -> Option<NativeTable> {
-    let start = 0x780000;
-    let region = plain.get(start..0x840000.min(plain.len()))?;
+    let start = 0x400000usize.min(plain.len());
+    let region = plain.get(start..plain.len())?;
     let start = start + crate::parser::unique_tag_end(region, &TABLE_HEADER)?;
     plain.get(start..start + SLOT_COUNT * SET_STRIDE)?;
     Some(NativeTable { start })
@@ -46,8 +47,55 @@ impl NativeTable {
         start..start + SET_STRIDE
     }
 
+    fn slot_structure_valid(&self, record: &[u8], range_start: usize, set: &NativeEquipmentSet) -> bool {
+        if record[..4] != [1, 0, 0, 0] || set.file_offset != range_start + NAME_OFFSET {
+            return false;
+        }
+        if self.first_name() != V302_SETS_HINT {
+            let gear = NAME_OFFSET + SET_NAME_TO_EQ_OFFSET;
+            let cores = gear + SET_EQ_TO_SC_OFFSET;
+            let occupied = |base: usize, count: usize| {
+                (0..count)
+                    .filter(|i| {
+                        let offset = base + i * STOREHOUSE_STRIDE;
+                        record[offset..offset + 2] != [0, 0]
+                    })
+                    .count()
+            };
+            if set.attributes.is_none()
+                || occupied(gear, 23) != set.items.len()
+                || occupied(cores, 8) != set.soul_cores.len()
+                || set.items.iter().any(|r| r.set_slot == 11)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Structural check sufficient to read Battle Preparation item references for
+    /// inventory lock/unlock protection: allows sold/disassembled items (`missing_count > 0`)
+    /// and residual bytes inside deleted/empty slots (`record[..4] == [0, 0, 0, 0]`).
+    pub(crate) fn references_valid(self, plain: &[u8], sets: &[NativeEquipmentSet]) -> bool {
+        for index in 0..SLOT_COUNT {
+            let range = self.slot(index);
+            let record = &plain[range.clone()];
+            let Some(set) = sets.iter().find(|s| s.index == index) else {
+                if record[..4] != [0, 0, 0, 0] {
+                    return false;
+                }
+                continue;
+            };
+            if !self.slot_structure_valid(record, range.start, set) {
+                return false;
+            }
+        }
+        true
+    }
+
     // Return empty slots only if all 20 records agree with the parsed snapshot.
-    // At a new location also require a complete set of resolved references.
+    // Allows old sets to contain already-disassembled items (`missing_count > 0`)
+    // as long as table structure and slot boundaries match completely.
     pub(crate) fn checked_slots(
         self,
         plain: &[u8],
@@ -64,28 +112,8 @@ impl NativeTable {
                 empty.push(index);
                 continue;
             };
-            if record[..4] != [1, 0, 0, 0] || set.file_offset != range.start + NAME_OFFSET {
+            if !self.slot_structure_valid(record, range.start, set) {
                 return None;
-            }
-            if self.first_name() != V302_SETS_HINT {
-                let gear = NAME_OFFSET + SET_NAME_TO_EQ_OFFSET;
-                let cores = gear + SET_EQ_TO_SC_OFFSET;
-                let occupied = |base: usize, count: usize| {
-                    (0..count)
-                        .filter(|i| {
-                            let offset = base + i * STOREHOUSE_STRIDE;
-                            record[offset..offset + 2] != [0, 0]
-                        })
-                        .count()
-                };
-                if set.attributes.is_none()
-                    || set.missing_count != 0
-                    || occupied(gear, 23) != set.items.len()
-                    || occupied(cores, 8) != set.soul_cores.len()
-                    || set.items.iter().any(|r| r.set_slot == 11)
-                {
-                    return None;
-                }
             }
         }
         (empty.len() + sets.len() == SLOT_COUNT).then_some(empty)
@@ -106,6 +134,10 @@ pub struct NativeLoadout {
     pub soul_cores: [Option<NativeItem>; 8],
     pub attributes: [u32; 7],
     pub shortcuts: ShortcutPages,
+    #[serde(default)]
+    pub samurai_guardian_spirit_id: Option<u32>,
+    #[serde(default)]
+    pub ninja_guardian_spirit_id: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -259,6 +291,27 @@ impl NativeLoadout {
                 )));
             }
             dst.copy_from_slice(&plain[it.file_offset..it.file_offset + STOREHOUSE_STRIDE]);
+        }
+        for (slot_off, expected_style, opt_id) in [
+            (GUARDIAN_SPIRITS, crate::lfmb::StyleKind::Samurai, self.samurai_guardian_spirit_id),
+            (GUARDIAN_SPIRITS + 4, crate::lfmb::StyleKind::Ninja, self.ninja_guardian_spirit_id),
+        ] {
+            let Some(gs_id) = opt_id else { continue };
+            let meta = crate::stat_cap_planner::guardian_spirit_by_save_id(gs_id)
+                .ok_or_else(|| invalid(format!("未知守护灵 ID {}", gs_id)))?;
+            let meta_style = crate::stat_cap_planner::guardian_spirit_style_kind(&meta.style);
+            if meta_style != crate::lfmb::StyleKind::Shared && meta_style != expected_style {
+                return Err(invalid(format!("守护灵「{}」与流派不匹配", meta.name)));
+            }
+            if !character.guardian_spirits.is_empty()
+                && !character
+                    .guardian_spirits
+                    .iter()
+                    .any(|g| g.save_id == gs_id && g.unlocked)
+            {
+                return Err(invalid(format!("守护灵「{}」尚未在当前存档解锁", meta.name)));
+            }
+            record[slot_off..slot_off + 4].copy_from_slice(&gs_id.to_le_bytes());
         }
         self.write_shortcuts(record, inventory, plain, catalog)
     }
@@ -439,6 +492,12 @@ pub(crate) fn apply(
                     (start + IDS, start + COUNTS + 64),
                     (start + STATS, start + STATS + 32),
                 ]);
+                if loadout.samurai_guardian_spirit_id.is_some() {
+                    allowed.push((start + GUARDIAN_SPIRITS, start + GUARDIAN_SPIRITS + 4));
+                }
+                if loadout.ninja_guardian_spirit_id.is_some() {
+                    allowed.push((start + GUARDIAN_SPIRITS + 4, start + GUARDIAN_SPIRITS + 8));
+                }
             }
         }
         patched[range].copy_from_slice(&record);
@@ -481,6 +540,16 @@ pub(crate) fn verify(
                 || set.shortcuts.as_ref() != Some(&loadout.shortcuts)
             {
                 return Err(invalid("属性或快捷键重读不一致"));
+            }
+            if loadout.samurai_guardian_spirit_id.is_some()
+                && set.samurai_guardian_spirit_id != loadout.samurai_guardian_spirit_id
+            {
+                return Err(invalid("武士守护灵重读不一致"));
+            }
+            if loadout.ninja_guardian_spirit_id.is_some()
+                && set.ninja_guardian_spirit_id != loadout.ninja_guardian_spirit_id
+            {
+                return Err(invalid("忍者守护灵重读不一致"));
             }
             for (off, pos, expected) in loadout.slots() {
                 let (refs, base) = if pos == 11 {
@@ -549,6 +618,8 @@ mod tests {
             soul_cores: std::array::from_fn(|_| None),
             attributes: [6, 5, 5, 5, 5, 5, 5],
             shortcuts: Default::default(),
+            samurai_guardian_spirit_id: Some(15), // 狗宾 (Samurai)
+            ninja_guardian_spirit_id: Some(137),  // 凤 (Ninja)
         };
         l.samurai[0] = Some(NativeItem {
             uid: 0x10001,
@@ -638,13 +709,15 @@ mod tests {
             },
             &[],
         );
-        for field in 0..4 {
+        for field in 0..6 {
             let mut bad = l.clone();
             match field {
                 0 => bad.attributes[0] = 7,
                 1 => bad.samurai[0].as_mut().unwrap().uid += 99,
                 2 => bad.samurai[1] = bad.samurai[0].clone(),
-                _ => bad.shortcuts[0][0] = Some("未知快捷键".into()),
+                3 => bad.shortcuts[0][0] = Some("未知快捷键".into()),
+                4 => bad.samurai_guardian_spirit_id = Some(137), // ninja-only spirit in samurai slot
+                _ => bad.ninja_guardian_spirit_id = Some(99999), // unknown spirit ID
             }
             reject(
                 NativeEdit {

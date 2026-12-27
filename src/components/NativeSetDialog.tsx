@@ -98,8 +98,8 @@ export function NativeSetDialog(props: Props) {
             creating && available == null ? '无可用槽位（游戏最多 20 套）。可覆盖已有战斗准备，或先暂存删除、撤销新增。' : (
               <>
                 {creating && reused && <div>写入时先删除「{reused.name}」，再将新方案放入该槽位。</div>}
-                <div>暂存当前双风格装备、绘卷、魂核、加点与快捷键，空位也会同步。</div>
-                <div>守护灵等未编辑字段沿用{creating ? '所选底版' : '目标槽'}。快捷键次数待游戏核对。</div>
+                <div>暂存当前双风格装备、绘卷、守护灵、魂核、加点与快捷键，空位也会同步。</div>
+                <div>武技分配、被动技能、忍术、称号恩惠与外观等未编辑字段沿用{creating ? '所选底版' : '目标槽'}（未选守护灵时也沿用底版）。</div>
               </>
             )}
           <div>点击顶部「写入存档」并确认后才会修改文件。</div>

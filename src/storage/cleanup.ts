@@ -5,12 +5,15 @@ export const cleanupKinds = ['饰品', '防具', '武器', '魂核'] as const;
 export type CleanupKind = typeof cleanupKinds[number];
 
 export type StarRuleMode = 'any' | 'include' | 'exclude';
+export type EnhancedArtRuleMode = 'any' | 'has' | 'include';
 
 export interface CleanupRules {
   minRarity: number;
   starMode: StarRuleMode;
   stars: string[];
   excludedStars: string[];
+  enhancedArtMode?: EnhancedArtRuleMode;
+  enhancedArts?: string[];
   matchAll: boolean;
   excludeStrict: boolean;
   preference: 'both' | 'stars' | 'quality';
@@ -19,6 +22,7 @@ export interface CleanupRules {
 
 export const defaultCleanupRules: CleanupRules = {
   minRarity: 4, starMode: 'any', stars: [], excludedStars: [],
+  enhancedArtMode: 'any', enhancedArts: [],
   matchAll: false, excludeStrict: false, preference: 'both', limit: 0,
 };
 
@@ -107,7 +111,9 @@ export interface CleanupGroup {
 
 function compareQuality(a: CleanupRow, b: CleanupRow) {
   const x = a.item, y = b.item;
-  return y.rarity - x.rarity || y.plus_value - x.plus_value || y.level - x.level ||
+  return y.rarity - x.rarity ||
+    Number(Boolean(y.enhanced_martial_art_name)) - Number(Boolean(x.enhanced_martial_art_name)) ||
+    y.plus_value - x.plus_value || y.level - x.level ||
     Number(y.locked) - Number(x.locked) || x.uid - y.uid;
 }
 
@@ -133,6 +139,16 @@ export function planCleanup(items: InventoryItem[], rules: CleanupRules, ctx: Cl
   const excludeStars = starMode === 'exclude' ? rules.excludedStars : [];
   const excludedSet = new Set(excludeStars);
   const minRarity = rules.minRarity ?? defaultCleanupRules.minRarity;
+  const enhancedArtMode: EnhancedArtRuleMode = rules.enhancedArtMode ?? 'any';
+  const includeArts = enhancedArtMode === 'include' ? (rules.enhancedArts ?? []) : [];
+  const enhancedArtFilterActive = enhancedArtMode === 'has' || (enhancedArtMode === 'include' && includeArts.length > 0);
+  const passesEnhancedArt = (it: InventoryItem) => {
+    if (!enhancedArtFilterActive) return true;
+    if (it.kind !== 'melee_weapon' && it.kind !== 'ranged_weapon') return true;
+    const art = it.enhanced_martial_art_name ?? null;
+    if (enhancedArtMode === 'has') return art !== null;
+    return art !== null && includeArts.includes(art);
+  };
   for (const item of items) {
     if (!cleanupKind(item)) continue;
     const style = item.kind === 'soul_core' ? null : ctx.getStyle(item);
@@ -175,7 +191,12 @@ export function planCleanup(items: InventoryItem[], rules: CleanupRules, ctx: Cl
       }
     }
     const uniqueSigNames = [...new Set(sigEffects.map(e => e.name))].sort();
-    const starSig = uniqueSigNames.join('\0');
+    const baseStarSig = uniqueSigNames.join('\0');
+    const isWeapon = item.kind === 'melee_weapon' || item.kind === 'ranged_weapon';
+    const artName = isWeapon ? (item.enhanced_martial_art_name ?? '') : '';
+    const starSig = enhancedArtFilterActive && artName
+      ? `${baseStarSig}\x01${artName}`
+      : baseStarSig;
     const starValue = uniqueSigNames.length === 1
       ? Math.max(0, ...sigEffects.map(e => e.raw_value || e.roll_percent || 0))
       : sigEffects.reduce((sum, e) => sum + (e.roll_percent ?? e.raw_value ?? 0), 0);
@@ -184,13 +205,21 @@ export function planCleanup(items: InventoryItem[], rules: CleanupRules, ctx: Cl
     const isPinned = !guard && ctx.pinned.has(item.uid);
     const isExcluded = !guard && !isPinned && Boolean(ctx.excluded?.has(item.uid));
     const belowMinRarity = !guard && !isPinned && !isExcluded && item.rarity < minRarity;
-    const reason = guard || (isPinned ? '手动保留' : isExcluded ? '手动清理' : belowMinRarity ? '低于最低保留品质' : '');
+    const failsEnhancedArt = !guard && !isPinned && !isExcluded && !belowMinRarity && !passesEnhancedArt(item);
+    const reason = guard ||
+      (isPinned ? '手动保留' :
+        isExcluded ? '手动清理' :
+        belowMinRarity ? '低于最低保留品质' :
+        failsEnhancedArt ? (artName ? '未命中指定强化武技' : '无强化武技') : '');
+    const effectiveHits = enhancedArtFilterActive && isWeapon && !failsEnhancedArt && matchedCount === 0
+      ? 1
+      : matchedCount;
     group.rows.push({
-      item, hits: matchedCount, priority, starScore, starSig, starValue,
+      item, hits: effectiveHits, priority, starScore, starSig, starValue,
       keep: Boolean(guard || isPinned),
       reason,
       protected: Boolean(guard),
-      excluded: isExcluded,
+      excluded: isExcluded || failsEnhancedArt,
     });
   }
   for (const { rows } of groups.values()) {
@@ -260,7 +289,12 @@ export function planCleanup(items: InventoryItem[], rules: CleanupRules, ctx: Cl
       if (row.keep) continue;
       if (winners.has(row)) {
         row.keep = true;
-        row.reason = includeStars.length ? '命中指定星号' : excludeStars.length ? '保留有效星号' : '保留星号';
+        const isArtWinner = enhancedArtFilterActive &&
+          (row.item.kind === 'melee_weapon' || row.item.kind === 'ranged_weapon') &&
+          Boolean(row.item.enhanced_martial_art_name);
+        row.reason = isArtWinner && !includeStars.length
+          ? (enhancedArtMode === 'include' ? '命中指定强化武技' : '保留强化武技')
+          : includeStars.length ? '命中指定星号' : excludeStars.length ? '保留有效星号' : '保留星号';
       } else if (row === best && keepBest) {
         row.keep = true;
         row.reason = rows.length === 1 ? '同组唯一' : hasAnyKept ? '额外保留最高品质' : '组内择优保底';
@@ -289,7 +323,7 @@ export function planCleanup(items: InventoryItem[], rules: CleanupRules, ctx: Cl
       });
     }
   }
-  return [...groups.values()].sort((a, b) => b.rows.length - a.rows.length);
+  return [...groups.values()].sort((a, b) => b.rows.length - a.rows.length || a.key.localeCompare(b.key));
 }
 
 export interface CleanupTemplate {
@@ -321,11 +355,19 @@ export function normalizeCleanupRules(raw: unknown): CleanupRules {
       : defaultCleanupRules.preference;
   const limit = typeof value.limit === 'number' && Number.isInteger(value.limit) && value.limit >= 0
     ? value.limit : defaultCleanupRules.limit;
+  const enhancedArtMode: EnhancedArtRuleMode =
+    value.enhancedArtMode === 'any' || value.enhancedArtMode === 'has' || value.enhancedArtMode === 'include'
+      ? value.enhancedArtMode
+      : 'any';
+  const enhancedArts = Array.isArray(value.enhancedArts) && value.enhancedArts.every(s => typeof s === 'string')
+    ? [...value.enhancedArts] : [];
   return {
     minRarity,
     starMode,
     stars,
     excludedStars,
+    enhancedArtMode,
+    enhancedArts,
     matchAll: false,
     excludeStrict: false,
     preference,
@@ -401,6 +443,10 @@ export function describeCleanupRules(rules: CleanupRules): string {
     parts.push(rules.excludedStars.length ? `排除 ${rules.excludedStars.length} 条星号` : '任意星号');
   } else {
     parts.push('任意星号');
+  }
+  if (rules.enhancedArtMode === 'has') parts.push('仅保留有强化武技');
+  else if (rules.enhancedArtMode === 'include' && rules.enhancedArts?.length) {
+    parts.push(`保留 ${rules.enhancedArts.length} 个强化武技`);
   }
   if (rules.limit > 0) parts.push(`每组≤${rules.limit}件`);
   if (rules.preference === 'stars') parts.push('星号优先');

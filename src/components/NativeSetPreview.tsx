@@ -2,10 +2,11 @@ import { AlertTriangle, CheckCircle2, Copy, Trash2, Undo2 } from 'lucide-react';
 import { computeCharacterLevel, defaultAttributes } from '../storage/builds';
 import { setDisplayName } from '../storage/setNames';
 import { CrucibleTag } from './WeaponMark';
-import type { NativeEquipmentSet, NativeSetItemRef } from '../types';
+import type { GuardianSpiritState, NativeEquipmentSet, NativeSetItemRef } from '../types';
 
 interface NativeSetPreviewProps {
   nativeSet: NativeEquipmentSet;
+  guardianSpirits?: GuardianSpiritState[];
   markedDelete: boolean;
   nativeWritable: boolean;
   reserved: boolean;
@@ -59,6 +60,7 @@ function NativeSlotTable({ list }: { list: NativeSetItemRef[] }) {
 
 export function NativeSetPreview({
   nativeSet,
+  guardianSpirits,
   markedDelete,
   nativeWritable,
   reserved,
@@ -69,6 +71,10 @@ export function NativeSetPreview({
 }: NativeSetPreviewProps) {
   const samuraiItems = nativeSet.items.filter((i) => i.style === 'samurai');
   const ninjaItems = nativeSet.items.filter((i) => i.style === 'ninja');
+  const findGs = (id?: number | null) =>
+    id != null ? guardianSpirits?.find((g) => g.save_id === id) ?? null : null;
+  const samGs = findGs(nativeSet.samurai_guardian_spirit_id);
+  const ninGs = findGs(nativeSet.ninja_guardian_spirit_id);
 
   return (
     <div className="native-build-preview">
@@ -134,11 +140,25 @@ export function NativeSetPreview({
 
       <div className="dual-style-grid">
         <section className="panel">
-          <h3>武士风格（{samuraiItems.length} 件）</h3>
+          <h3>
+            武士风格（{samuraiItems.length} 件）
+            {samGs && (
+              <span className="tag" data-tone="accent" style={{ marginLeft: 8, fontWeight: 500 }}>
+                守护灵：{samGs.name} Lv.{samGs.level}
+              </span>
+            )}
+          </h3>
           <NativeSlotTable list={samuraiItems} />
         </section>
         <section className="panel">
-          <h3>忍者风格（{ninjaItems.length} 件）</h3>
+          <h3>
+            忍者风格（{ninjaItems.length} 件）
+            {ninGs && (
+              <span className="tag" data-tone="accent" style={{ marginLeft: 8, fontWeight: 500 }}>
+                守护灵：{ninGs.name} Lv.{ninGs.level}
+              </span>
+            )}
+          </h3>
           <NativeSlotTable list={ninjaItems} />
         </section>
       </div>

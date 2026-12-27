@@ -29,6 +29,7 @@ import type {
 
 interface SoulCorePlannerDialogProps {
   item: InventoryItem;
+  initialTargetPrefixes?: readonly number[];
   onClose: () => void;
 }
 
@@ -97,7 +98,7 @@ function TargetRange({ option, target, onChange, onRemove, disabled }: {
   );
 }
 
-export const SoulCorePlannerDialog = ({ item, onClose }: SoulCorePlannerDialogProps) => {
+export const SoulCorePlannerDialog = ({ item, initialTargetPrefixes, onClose }: SoulCorePlannerDialogProps) => {
   const dialog = useRef<HTMLDialogElement>(null);
   const [inspect, setInspect] = useState<SoulCoreInspectPayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -131,6 +132,19 @@ export const SoulCorePlannerDialog = ({ item, onClose }: SoulCorePlannerDialogPr
         if (!alive) return;
         setInspect(payload);
         setProtectedSlots([]);
+        if (initialTargetPrefixes && initialTargetPrefixes.length > 0) {
+          const prefSet = new Set(initialTargetPrefixes);
+          const prefill = payload.eligible_targets.find((opt) => prefSet.has(opt.group_key));
+          if (prefill) {
+            setTargets([
+              {
+                group_key: prefill.group_key,
+                min_raw_value: null,
+                max_raw_value: null,
+              },
+            ]);
+          }
+        }
       })
       .catch((err) => {
         if (!alive) return;

@@ -69,6 +69,8 @@ fn save_copy_roundtrip() {
                 soul_cores: Default::default(),
                 attributes: snap.character.as_ref().unwrap().attributes,
                 shortcuts: Default::default(),
+                samurai_guardian_spirit_id: None,
+                ninja_guardian_spirit_id: None,
             }),
         },
     };
@@ -197,6 +199,8 @@ fn copy_loadout(set: &nioh3_core::parser::NativeEquipmentSet) -> NativeLoadout {
         soul_cores: Default::default(),
         attributes: set.attributes.unwrap(),
         shortcuts: set.shortcuts.clone().unwrap(),
+        samurai_guardian_spirit_id: set.samurai_guardian_spirit_id,
+        ninja_guardian_spirit_id: set.ninja_guardian_spirit_id,
     };
     for (refs, soul) in [(&set.items, false), (&set.soul_cores, true)] {
         for r in refs {

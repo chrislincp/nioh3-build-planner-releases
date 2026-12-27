@@ -6,6 +6,7 @@ const storage = new Map();
 globalThis.localStorage = {
   getItem: key => storage.get(key) ?? null,
   setItem: (key, value) => storage.set(key, value),
+  removeItem: key => storage.delete(key),
 };
 const vite = await createServer({
   configFile: false,
@@ -14,7 +15,8 @@ const vite = await createServer({
 });
 try {
   const {
-    createEmptyDraft, loadBuildLibrary, saveBuildLibrary, nativeCapacity, indexDraftItems,
+    createEmptyDraft, loadBuildLibrary, loadSavedBuildLibrary, saveBuildLibrary, savedOnlyLibrary,
+    importableBuilds, clearLegacyBuilds, nativeCapacity, indexDraftItems,
     createDraftFromCurrentEquipped, createDraftFromNativeSet, planStatus, assignEquipSlot,
   } = await vite.ssrLoadModule('/src/storage/builds.ts');
   const { changeSoulCore } = await vite.ssrLoadModule('/src/storage/soulCores.ts');
@@ -28,6 +30,32 @@ try {
   assert.equal(loadBuildLibrary('A').plans.length, 101);
   assert.equal(loadBuildLibrary('B').plans.length, 0);
   assert.equal(storage.get('nioh3_build_drafts_v1'), original);
+
+  // Unsaved drafts (saved === null) are excluded from savedOnlyLibrary / loadSavedBuildLibrary / importableBuilds
+  assert.equal(loadSavedBuildLibrary('A').plans.length, 0);
+  const unsavedGlobal = createEmptyDraft('temp-offline');
+  const savedGlobal = createEmptyDraft('saved-offline');
+  assert.ok(saveBuildLibrary({
+    plans: [
+      { draft: unsavedGlobal, saved: null },
+      { draft: savedGlobal, saved: savedGlobal },
+    ],
+    activeId: unsavedGlobal.id,
+  }));
+  const imported = importableBuilds([]);
+  assert.equal(imported.length, 1);
+  assert.equal(imported[0].draft.id, savedGlobal.id);
+  assert.ok(clearLegacyBuilds());
+  assert.equal(importableBuilds([]).length, 0);
+  const mixed = savedOnlyLibrary({
+    plans: [
+      { draft: unsavedGlobal, saved: null },
+      { draft: { ...savedGlobal, name: 'edited-unsaved' }, saved: savedGlobal },
+    ],
+    activeId: unsavedGlobal.id,
+  });
+  assert.equal(mixed.plans.length, 1);
+  assert.equal(mixed.plans[0].draft.name, 'saved-offline');
 
   const removed = new Set([1, 3]);
   const edits = [{ action: 'rename', index: 0 }, { action: 'overwrite', index: 2 }];

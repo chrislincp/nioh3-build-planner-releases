@@ -69,6 +69,9 @@ export interface InventoryItem {
   is_new: boolean;
   is_favourite: boolean;
   is_crucible: boolean;
+  enhanced_martial_art_id?: number | null;
+  enhanced_martial_art_name?: string | null;
+  crucible_martial_art_name?: string | null;
   equipped_samurai_slot: string | null;
   equipped_ninja_slot: string | null;
   equipped_onmyo_seat: string | null;
@@ -113,6 +116,8 @@ export interface NativeSetItemRef {
   rarity: number;
   rarity_name: string;
   is_crucible: boolean;
+  enhanced_martial_art_name?: string | null;
+  crucible_martial_art_name?: string | null;
   grace_or_set: string | null;
   star_count: number;
   present_in: ItemLocation | null;
@@ -135,6 +140,8 @@ export interface NativeEquipmentSet {
   soul_cores: NativeSetItemRef[];
   attributes: number[] | null;
   shortcuts: (string | null)[][] | null;
+  samurai_guardian_spirit_id?: number | null;
+  ninja_guardian_spirit_id?: number | null;
   missing_count: number;
   samurai_sets: ActiveSetCount[];
   ninja_sets: ActiveSetCount[];
@@ -185,12 +192,25 @@ export interface SnapshotStats {
   unique_inv_index_verified: boolean;
 }
 
+export interface GuardianSpiritState {
+  save_id: number;
+  name: string;
+  style: StyleKind;
+  level: number;
+  max_level: number;
+  unlocked: boolean;
+  effects_summary?: string[];
+}
+
 export interface CharacterStats {
   level: number;
   attributes: number[];
   initial_attributes: number[];
   amrita?: number | null;
   max_reachable_level?: number;
+  samurai_guardian_spirit_id?: number | null;
+  ninja_guardian_spirit_id?: number | null;
+  guardian_spirits?: GuardianSpiritState[];
 }
 
 export interface SaveSnapshot {
@@ -235,11 +255,22 @@ export interface EffectTemplateDef {
   set_id: number;
 }
 
+export interface EnhancedMartialArtDef {
+  id: number;
+  name: string;
+  weapon_category: string;
+  weapon_label: string;
+  style: 'samurai' | 'ninja';
+  bias: 'damage' | 'ki_damage' | string;
+  desc: string;
+}
+
 export interface CodexPayload {
   source: string;
   sets: SetBonusDef[];
   effects: EffectTemplateDef[];
   consumables: string[];
+  enhanced_martial_arts?: EnhancedMartialArtDef[];
   item_count: number;
   variant_count: number;
 }
@@ -327,6 +358,8 @@ export interface NativeLoadout {
   soul_cores: NativeSlot[];
   attributes: number[];
   shortcuts: (string | null)[][];
+  samurai_guardian_spirit_id?: number | null;
+  ninja_guardian_spirit_id?: number | null;
 }
 
 export type NativeEdit = { index: number; name: string } & (
@@ -753,4 +786,230 @@ export interface EquipmentGracePlanResponse {
   message: string;
   moves: EquipmentGraceMove[];
   expanded_states: number;
+}
+
+// =========================================================================
+// Single-Stat Extreme Build Planner (单属性极限配装)
+// =========================================================================
+
+export interface StatCapTargetOption {
+  name: string;
+  fmt: string;
+  featured: boolean;
+  set_sources: number;
+  gear_sources: number;
+  soul_core_sources: number;
+  scroll_sources: number;
+  external_sources: number;
+  cap_formatted: string | null;
+}
+
+export interface StatCapTargetSpec {
+  effect_name: string;
+  min_threshold_raw?: number | null;
+}
+
+export interface StatCapSlotTargetValue {
+  effect_name: string;
+  current_raw: number;
+  current_formatted: string;
+  final_raw: number;
+  final_formatted: string;
+  source_tag: string;
+}
+
+export interface StatCapSetTargetBonus {
+  effect_name: string;
+  bonus_raw: number;
+  bonus_formatted: string;
+}
+
+export interface StatCapTargetTotal {
+  effect_name: string;
+  fmt: string;
+  build_raw: number;
+  build_formatted: string;
+  external_raw: number;
+  external_formatted: string;
+  grand_total_raw: number;
+  grand_total_formatted: string;
+  effective_total_raw: number;
+  effective_total_formatted: string;
+  overflow_raw: number;
+  overflow_formatted: string | null;
+  threshold_raw: number | null;
+  threshold_met: boolean | null;
+}
+
+export interface StatCapResponseTarget {
+  effect_name: string;
+  fmt: string;
+  target_prefixes: number[];
+  stat_cap: StatCapLimitInfo | null;
+  threshold_raw: number | null;
+  threshold_formatted: string | null;
+}
+
+export interface StatCapRequest {
+  effect_name: string;
+  targets?: StatCapTargetSpec[];
+  style: 'samurai' | 'ninja';
+  agility: 'any' | 'B' | 'A';
+  min_rarity: number;
+  location: 'all' | 'backpack';
+  locked_only: boolean;
+  stat_mode: 'any' | 'fit_current';
+  main_weapon_category: string | null;
+  main_weapon_enhanced_art_mode?: 'any' | 'has' | 'none';
+  main_weapon_enhanced_arts?: string[];
+  allow_temper: boolean;
+  allow_grace_temper: boolean;
+  attributes: [number, number, number, number, number, number, number];
+  pinned_slots?: Record<string, number>;
+  pinned_scroll_key?: string | null;
+  secondary_effect_name?: string | null;
+  primary_threshold_raw?: number | null;
+}
+
+export interface StatCapLimitInfo {
+  cap_raw: number;
+  cap_formatted: string;
+  label: string;
+}
+
+export interface StatCapExternalSource {
+  category: 'guardian_spirit' | 'clan' | 'title' | 'passive_skill' | string;
+  category_label: string;
+  name: string;
+  value_raw: number;
+  value_formatted: string;
+  detail: string;
+  has_downside: boolean;
+  downside_note: string | null;
+  guardian_spirit_save_id?: number | null;
+  unlocked?: boolean | null;
+  current_level?: number | null;
+  max_level?: number | null;
+  current_value_formatted?: string | null;
+}
+
+export interface StatCapExternalSummary {
+  total_raw: number;
+  total_formatted: string;
+  sources: StatCapExternalSource[];
+}
+
+export interface StatCapCombatBuff {
+  id: string;
+  category: 'onmyo_ninjutsu' | 'conditional' | 'set_trigger' | string;
+  category_label: string;
+  name: string;
+  value_raw: number;
+  value_formatted: string;
+  condition_note: string;
+  from_current_build: boolean;
+  is_reference: boolean;
+  exclusive_group?: string | null;
+}
+
+export interface StatCapSlotContribution {
+  slot_key: string;
+  slot_label: string;
+  item_uid: number | null;
+  item_id: number | null;
+  item_name: string;
+  item_rarity: number | null;
+  item_level: number | null;
+  item_plus: number | null;
+  set_name: string | null;
+  current_raw: number;
+  current_formatted: string;
+  final_raw: number;
+  final_formatted: string;
+  source_tag: string;
+  action_hint: string | null;
+  grace_from: string | null;
+  grace_to: string | null;
+  can_open_planner: 'equipment' | 'soul_core' | 'scroll' | null;
+  scroll_stable_key: string | null;
+  is_pinned: boolean;
+  secondary_final_raw?: number | null;
+  secondary_final_formatted?: string | null;
+  secondary_source_tag?: string | null;
+  target_contributions?: StatCapSlotTargetValue[];
+}
+
+export interface StatCapSetActivation {
+  set_name: string;
+  is_grace: boolean;
+  pieces: number;
+  effective_pieces: number;
+  bonus_raw: number;
+  bonus_formatted: string;
+  tier_details: string[];
+  secondary_bonus_raw?: number | null;
+  secondary_bonus_formatted?: string | null;
+  target_bonuses?: StatCapSetTargetBonus[];
+}
+
+export interface StatCapBuildResult {
+  total_raw: number;
+  total_formatted: string;
+  from_sets_raw: number;
+  from_sets_formatted: string;
+  from_gear_raw: number;
+  from_gear_formatted: string;
+  from_scroll_raw: number;
+  from_scroll_formatted: string;
+  from_soul_cores_raw: number;
+  from_soul_cores_formatted: string;
+  external_raw: number;
+  external_formatted: string;
+  grand_total_raw: number;
+  grand_total_formatted: string;
+  effective_total_raw: number;
+  effective_total_formatted: string;
+  overflow_raw: number;
+  overflow_formatted: string | null;
+  has_minus_one: boolean;
+  agility: string | null;
+  weight_ratio: number | null;
+  action_count: number;
+  active_sets: StatCapSetActivation[];
+  slots: StatCapSlotContribution[];
+  threshold_met?: boolean | null;
+  secondary_total_raw?: number | null;
+  secondary_total_formatted?: string | null;
+  secondary_external_raw?: number | null;
+  secondary_external_formatted?: string | null;
+  secondary_grand_total_raw?: number | null;
+  secondary_grand_total_formatted?: string | null;
+  target_totals?: StatCapTargetTotal[];
+}
+
+export interface StatCapGapItem {
+  slot_label: string;
+  detail: string;
+  gap_raw: number;
+  gap_formatted: string;
+}
+
+export interface StatCapResponse {
+  game_build: string;
+  effect_name: string;
+  fmt: string;
+  target_prefixes: number[];
+  targets?: StatCapResponseTarget[];
+  stat_cap: StatCapLimitInfo | null;
+  external: StatCapExternalSummary;
+  combat_buffs: StatCapCombatBuff[];
+  secondary_effect_name?: string | null;
+  secondary_fmt?: string | null;
+  primary_threshold_raw?: number | null;
+  primary_threshold_formatted?: string | null;
+  theoretical: StatCapBuildResult;
+  inventory_potential: StatCapBuildResult | null;
+  inventory_as_is: StatCapBuildResult | null;
+  gaps: StatCapGapItem[];
+  note: string;
 }

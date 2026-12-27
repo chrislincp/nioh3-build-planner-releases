@@ -21,6 +21,7 @@ export type SolverPriorityMode = 'ethereal' | 'stars';
 export type AgilityTarget = 'any' | 'A' | 'B';
 export type SolverLocation = 'all' | 'backpack';
 export type StatConstraintMode = 'any' | 'fit_current';
+export type SolverEnhancedArtMode = 'any' | 'has' | 'none';
 
 export interface SolverSetTarget {
   setName: string;
@@ -42,6 +43,8 @@ export interface SolverRequest {
   statMode: StatConstraintMode;
   mainWeaponCategory?: string; // 'all' or specific category name
   subWeaponCategory?: string;
+  mainWeaponEnhancedArtMode?: SolverEnhancedArtMode;
+  mainWeaponEnhancedArts?: string[];
   pinnedSlots: Partial<Record<SolverSlotKey, InventoryItem>>;
   preferredStars: string[];
   attributes: Record<AttributeKey, number>;
@@ -60,6 +63,8 @@ export interface SolverTemplateConfig {
   statMode: StatConstraintMode;
   mainWeaponCategory: string;
   subWeaponCategory: string;
+  mainWeaponEnhancedArtMode?: SolverEnhancedArtMode;
+  mainWeaponEnhancedArts?: string[];
   subWeaponAsPendant: boolean;
   rangedAsPendant: boolean;
   preferredStars: string[];
@@ -204,6 +209,14 @@ function itemMatchesSlot(
   if (req.minRarity > 0 && item.rarity < req.minRarity) return false;
   if (slot === 'main_weapon' && req.mainWeaponCategory && req.mainWeaponCategory !== 'all') {
     if (item.category !== req.mainWeaponCategory) return false;
+  }
+  if (slot === 'main_weapon') {
+    const mode = req.mainWeaponEnhancedArtMode ?? 'any';
+    const arts = req.mainWeaponEnhancedArts ?? [];
+    const art = item.enhanced_martial_art_name ?? null;
+    if (mode === 'has' && !art) return false;
+    if (mode === 'none' && art) return false;
+    if (mode !== 'none' && arts.length > 0 && (!art || !arts.includes(art))) return false;
   }
   if (slot === 'sub_weapon' && req.subWeaponCategory && req.subWeaponCategory !== 'all') {
     if (item.category !== req.subWeaponCategory) return false;
@@ -355,7 +368,9 @@ function buildCanonicalKey(
     !req.pinnedSlots.main_weapon &&
     !req.pinnedSlots.sub_weapon &&
     !req.subWeaponAsPendant &&
-    (req.mainWeaponCategory ?? 'all') === (req.subWeaponCategory ?? 'all');
+    (req.mainWeaponCategory ?? 'all') === (req.subWeaponCategory ?? 'all') &&
+    (req.mainWeaponEnhancedArtMode ?? 'any') === 'any' &&
+    !(req.mainWeaponEnhancedArts?.length);
   const sameAccPair = !req.pinnedSlots.acc_1 && !req.pinnedSlots.acc_2;
 
   const uidOf = (k: SolverSlotKey) => {
@@ -1176,14 +1191,23 @@ function diagnoseFailure(
 
   if (
     (req.mainWeaponCategory && req.mainWeaponCategory !== 'all') ||
-    (req.subWeaponCategory && req.subWeaponCategory !== 'all')
+    (req.subWeaponCategory && req.subWeaponCategory !== 'all') ||
+    (req.mainWeaponEnhancedArtMode && req.mainWeaponEnhancedArtMode !== 'any') ||
+    (req.mainWeaponEnhancedArts && req.mainWeaponEnhancedArts.length > 0)
   ) {
-    if (probe({ mainWeaponCategory: 'all', subWeaponCategory: 'all' }).length > 0) {
+    if (
+      probe({
+        mainWeaponCategory: 'all',
+        subWeaponCategory: 'all',
+        mainWeaponEnhancedArtMode: 'any',
+        mainWeaponEnhancedArts: [],
+      }).length > 0
+    ) {
       out.push({
         tone: 'warn',
-        title: '武器种类限制导致无解',
-        detail: '将主/副武器类型放宽为「不限」后可凑齐目标套装。',
-        action: { kind: 'relax_weapons', label: '不限武器类型' },
+        title: '武器类型或强化武技限制导致无解',
+        detail: '将主/副武器类型与强化武技条件放宽为「不限」后可凑齐目标套装。',
+        action: { kind: 'relax_weapons', label: '不限武器条件' },
       });
     }
   }
@@ -1246,6 +1270,8 @@ export const DEFAULT_SOLVER_CONFIG: SolverTemplateConfig = {
   statMode: 'any',
   mainWeaponCategory: 'all',
   subWeaponCategory: 'all',
+  mainWeaponEnhancedArtMode: 'any',
+  mainWeaponEnhancedArts: [],
   subWeaponAsPendant: true,
   rangedAsPendant: true,
   preferredStars: [],
@@ -1283,6 +1309,13 @@ export function normalizeSolverTemplateConfig(raw: unknown): SolverTemplateConfi
   const subWeaponCategory = typeof obj.subWeaponCategory === 'string' && obj.subWeaponCategory.trim()
     ? obj.subWeaponCategory.trim()
     : 'all';
+  const mainWeaponEnhancedArtMode: SolverEnhancedArtMode =
+    obj.mainWeaponEnhancedArtMode === 'has' || obj.mainWeaponEnhancedArtMode === 'none'
+      ? obj.mainWeaponEnhancedArtMode
+      : 'any';
+  const mainWeaponEnhancedArts = Array.isArray(obj.mainWeaponEnhancedArts)
+    ? Array.from(new Set(obj.mainWeaponEnhancedArts.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)))
+    : [];
   const preferredStars = Array.isArray(obj.preferredStars)
     ? Array.from(new Set(obj.preferredStars.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)))
     : [];
@@ -1298,6 +1331,8 @@ export function normalizeSolverTemplateConfig(raw: unknown): SolverTemplateConfi
     statMode,
     mainWeaponCategory,
     subWeaponCategory,
+    mainWeaponEnhancedArtMode,
+    mainWeaponEnhancedArts,
     subWeaponAsPendant: typeof obj.subWeaponAsPendant === 'boolean' ? obj.subWeaponAsPendant : true,
     rangedAsPendant: typeof obj.rangedAsPendant === 'boolean' ? obj.rangedAsPendant : true,
     preferredStars,

@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Check, ChevronDown, ChevronRight, Lock, RotateCcw, Save, ShieldCheck, Trash2, Unlock, X,
 } from 'lucide-react';
@@ -8,16 +8,18 @@ import {
   planCleanup, saveCleanupTemplates, upsertCleanupTemplate,
   type CleanupGroup, type CleanupKind, type CleanupRow, type CleanupRules, type CleanupTemplate,
 } from '../storage/cleanup';
-import type { InventoryItem, NativeEdit, NativeEquipmentSet } from '../types';
+import type { CodexPayload, InventoryItem, NativeEdit, NativeEquipmentSet } from '../types';
 import { Dialog } from './Dialog';
 import { MultiSelectCombobox, Select } from './Select';
 import { StarPriorityList } from './StarPriorityList';
 import { matchesStyle, useEquipmentStyle } from './useEquipmentStyle';
+import { buildEnhancedArtOptions, matchesEnhancedArt, type EnhancedArtMode } from './WeaponMark';
 import { weaponCategories } from './inventorySort';
 import './quickCleanup.css';
 
 interface QuickCleanupProps {
   items: InventoryItem[];
+  codex?: CodexPayload | null;
   scope: string;
   startKind: CleanupKind;
   nativeSets: NativeEquipmentSet[];
@@ -31,6 +33,8 @@ interface QuickCleanupProps {
   onOpenCommit: () => void;
   onClose: () => void;
 }
+
+const EMPTY_UID_SET: ReadonlySet<number> = new Set();
 
 const styleNames = { samurai: '武士', ninja: '忍者', shared: '通用', unknown: '风格待核对' };
 const minRarities = [
@@ -129,7 +133,14 @@ const PreviewGroup = ({
                     )}
                   </small>
                 </span>
-                <span className="qc-stars">{starText(item) || <small>无星号词条</small>}</span>
+                <span className="qc-stars">
+                  {item.enhanced_martial_art_name && (
+                    <span className="tag" data-tone="ethereal" style={{ marginRight: 6 }}>
+                      强化·{item.enhanced_martial_art_name}
+                    </span>
+                  )}
+                  {starText(item) || (!item.enhanced_martial_art_name && <small>无星号词条</small>)}
+                </span>
                 <span className={keep ? 'qc-keep' : item.star_count ? 'qc-warn' : ''}>
                   {guarded && <ShieldCheck size={13} />} {reason}
                 </span>
@@ -184,7 +195,7 @@ const PreviewGroup = ({
 };
 
 export const QuickCleanupDialog = ({
-  items, scope, startKind, nativeSets, nativeEdits, staged, pendingTotal,
+  items, codex, scope, startKind, nativeSets, nativeEdits, staged, pendingTotal,
   writable, bulkEnabled, stagedUnlocks, onStage, onOpenCommit, onClose,
 }: QuickCleanupProps) => {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -208,6 +219,7 @@ export const QuickCleanupDialog = ({
   const [style, setStyle] = useState<'samurai' | 'ninja' | 'unknown' | ''>('');
   const [part, setPart] = useState('');
   const [location, setLocation] = useState('');
+  const [enhancedArtFilter, setEnhancedArtFilter] = useState<EnhancedArtMode>('any');
   const [search, setSearch] = useState('');
   const [keepTab, setKeepTab] = useState(false);
   const [changesOnly, setChangesOnly] = useState(false);
@@ -352,34 +364,93 @@ export const QuickCleanupDialog = ({
     return [...counts].sort((a, b) => b[1] - a[1]).map(([name, n]) => ({ value: name, label: name, hint: `${n} 件` }));
   }, [inventory]);
 
-  const groups = useMemo(() => planCleanup(inventory, rules, {
-    getStyle, references: references ?? new Map(), staged, pinned, excluded,
-  }), [inventory, rules, getStyle, references, staged, pinned, excluded]);
+  const enhancedArtOptions = useMemo(
+    () =>
+      kind === '武器'
+        ? buildEnhancedArtOptions(inventory, codex?.enhanced_martial_arts, {
+            style: style === 'unknown' ? '' : style,
+            weaponCategory: part,
+          })
+        : [],
+    [inventory, kind, codex?.enhanced_martial_arts, style, part],
+  );
 
-  const preview = useMemo(() => {
-    const terms = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return groups.flatMap(group => {
+  // Defer heavy re-planning & preview filtering so radio/select clicks repaint immediately
+  const deferredRules = useDeferredValue(rules);
+  const deferredSearch = useDeferredValue(search);
+  const deferredEnhancedArtFilter = useDeferredValue(enhancedArtFilter);
+  const isUpdatingPreview =
+    deferredRules !== rules ||
+    deferredSearch !== search ||
+    deferredEnhancedArtFilter !== enhancedArtFilter;
+
+  const baseGroups = useMemo(() => planCleanup(inventory, deferredRules, {
+    getStyle, references: references ?? new Map(), staged, pinned: EMPTY_UID_SET, excluded: EMPTY_UID_SET,
+  }), [inventory, deferredRules, getStyle, references, staged]);
+
+  const groups = useMemo(() => {
+    if (pinned.size === 0 && excluded.size === 0) return baseGroups;
+    return planCleanup(inventory, deferredRules, {
+      getStyle, references: references ?? new Map(), staged, pinned, excluded,
+    });
+  }, [baseGroups, inventory, deferredRules, getStyle, references, staged, pinned, excluded]);
+
+  const filterGroups = (source: CleanupGroup[]) => {
+    const terms = deferredSearch.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    return source.flatMap(group => {
       if (style === 'unknown' && group.style !== null) return [];
       if ((style === 'samurai' || style === 'ninja') && !matchesStyle(group.style, style)) return [];
       const rows = group.rows.filter(({ item }) => {
         if (part && item.category !== part) return false;
         if (location && item.location !== location) return false;
+        if (kind === '武器' && !matchesEnhancedArt(item, deferredEnhancedArtFilter)) return false;
         if (!terms.length) return true;
         const fields = [
           item.name,
           item.grace_name ?? '',
           item.set_name ?? '',
+          item.enhanced_martial_art_name ?? '',
+          item.crucible_martial_art_name ?? '',
           ...item.effects.filter(e => e.is_star).map(e => e.name),
         ].join(' ').toLowerCase();
         return terms.every(term => fields.includes(term));
       });
       return rows.length ? [{ group, rows }] : [];
     });
-  }, [groups, style, search, part, location]);
+  };
+
+  // Compute group order from the base plan (without manual pin/exclude flips) so
+  // clicking「改为保留」or「改为清理」never reshuffles groups under the user's cursor.
+  const stableGroupRank = useMemo(() => {
+    const basePreview = filterGroups(baseGroups);
+    const ranked = basePreview
+      .map(({ group, rows }) => ({
+        group,
+        rows: rows.filter(r => r.keep === keepTab && (!changesOnly || willChangeLock(r, staged))),
+      }))
+      .sort((a, b) => {
+        if (!keepTab) {
+          const aRiskyUnlock = a.rows.filter(r => r.item.locked && (r.item.star_count > 0 || r.item.rarity === 5)).length;
+          const bRiskyUnlock = b.rows.filter(r => r.item.locked && (r.item.star_count > 0 || r.item.rarity === 5)).length;
+          if (bRiskyUnlock !== aRiskyUnlock) return bRiskyUnlock - aRiskyUnlock;
+          const aUnlock = a.rows.filter(r => r.item.locked).length;
+          const bUnlock = b.rows.filter(r => r.item.locked).length;
+          if (bUnlock !== aUnlock) return bUnlock - aUnlock;
+        } else {
+          const aLock = a.rows.filter(r => willChangeLock(r, staged)).length;
+          const bLock = b.rows.filter(r => willChangeLock(r, staged)).length;
+          if (bLock !== aLock) return bLock - aLock;
+        }
+        return b.group.rows.length - a.group.rows.length || a.group.key.localeCompare(b.group.key);
+      });
+    return new Map(ranked.map((entry, idx) => [entry.group.key, idx]));
+  }, [baseGroups, style, deferredSearch, part, location, deferredEnhancedArtFilter, keepTab, changesOnly, staged]);
+
+  const preview = useMemo(() => filterGroups(groups), [groups, style, deferredSearch, part, location, deferredEnhancedArtFilter]);
 
   useLayoutEffect(() => {
     if (list.current) list.current.scrollTop = 0;
-  }, [kind, rules, style, search, part, location, keepTab, changesOnly]);
+  }, [kind, deferredRules, style, deferredSearch, part, location, deferredEnhancedArtFilter, keepTab, changesOnly]);
 
   const visible = preview.flatMap(g => g.rows);
   const keep = visible.filter(r => r.keep);
@@ -399,21 +470,12 @@ export const QuickCleanupDialog = ({
       }))
       .filter(g => g.rows.length > 0);
     return listGroups.sort((a, b) => {
-      if (!keepTab) {
-        const aRiskyUnlock = a.rows.filter(r => r.item.locked && (r.item.star_count > 0 || r.item.rarity === 5)).length;
-        const bRiskyUnlock = b.rows.filter(r => r.item.locked && (r.item.star_count > 0 || r.item.rarity === 5)).length;
-        if (bRiskyUnlock !== aRiskyUnlock) return bRiskyUnlock - aRiskyUnlock;
-        const aUnlock = a.rows.filter(r => r.item.locked).length;
-        const bUnlock = b.rows.filter(r => r.item.locked).length;
-        if (bUnlock !== aUnlock) return bUnlock - aUnlock;
-      } else {
-        const aLock = a.rows.filter(r => willChangeLock(r, staged)).length;
-        const bLock = b.rows.filter(r => willChangeLock(r, staged)).length;
-        if (bLock !== aLock) return bLock - aLock;
-      }
-      return b.group.rows.length - a.group.rows.length;
+      const ra = stableGroupRank.get(a.group.key) ?? Number.MAX_SAFE_INTEGER;
+      const rb = stableGroupRank.get(b.group.key) ?? Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      return b.group.rows.length - a.group.rows.length || a.group.key.localeCompare(b.group.key);
     });
-  }, [preview, keepTab, changesOnly, staged]);
+  }, [preview, keepTab, changesOnly, staged, stableGroupRank]);
 
   const allCollapsed = shown.length > 0 && shown.every(({ group }) => collapsedKeys.has(group.key));
   const toggleAllCollapse = () => {
@@ -428,11 +490,12 @@ export const QuickCleanupDialog = ({
     });
   };
 
-  const hasRangeFilter = Boolean(style || part || location || search.trim());
+  const hasRangeFilter = Boolean(style || part || location || enhancedArtFilter !== 'any' || search.trim());
   const resetRange = () => {
     setStyle('');
     setPart('');
     setLocation('');
+    setEnhancedArtFilter('any');
     setSearch('');
   };
 
@@ -559,6 +622,55 @@ export const QuickCleanupDialog = ({
             '按职业、型号、恩宠/套装分组（地狱武器单算），每组保底 1 件。'}</small>
           <Select<number> label="最低保留品质" value={rules.minRarity}
             options={minRarities} onChange={minRarity => update({ minRarity })} />
+          {kind === '武器' && (
+            <>
+              <div className="qc-star-mode">
+                <strong>神宝强化武技</strong>
+                <label>
+                  <input
+                    type="radio"
+                    name="enhancedArtMode"
+                    checked={(rules.enhancedArtMode ?? 'any') === 'any'}
+                    onChange={() => update({ enhancedArtMode: 'any' })}
+                  />
+                  不限（含无强化武技武器）
+                </label>
+                <label>
+                  <input
+                    type="radio"
+                    name="enhancedArtMode"
+                    checked={rules.enhancedArtMode === 'has'}
+                    onChange={() => update({ enhancedArtMode: 'has' })}
+                  />
+                  仅保留有强化武技的武器
+                </label>
+                <label>
+                  <input
+                    type="radio"
+                    name="enhancedArtMode"
+                    checked={rules.enhancedArtMode === 'include'}
+                    onChange={() => update({ enhancedArtMode: 'include' })}
+                  />
+                  仅保留指定强化武技
+                </label>
+              </div>
+              {rules.enhancedArtMode === 'include' && (
+                <>
+                  <MultiSelectCombobox
+                    label="保留强化武技白名单"
+                    options={enhancedArtOptions}
+                    selected={rules.enhancedArts ?? []}
+                    placeholder="搜索要保留的强化武技（如 瑞云、拔即斩…）"
+                    emptyLabel="当前库存武器无强化武技"
+                    onSelectedChange={(enhancedArts) => update({ enhancedArts })}
+                  />
+                  {(rules.enhancedArts?.length ?? 0) === 0 && (
+                    <small>未选武技，暂不按强化武技过滤。</small>
+                  )}
+                </>
+              )}
+            </>
+          )}
           <div className="qc-star-mode">
             <strong>星号词条</strong>
             <label><input type="radio" name="stars" checked={rules.starMode === 'any'}
@@ -631,11 +743,24 @@ export const QuickCleanupDialog = ({
                 options={[{ value: '', label: kind === '武器' ? '全部武器' : '全部部位' },
                   ...parts.map(value => ({ value, label: value }))]} />
             )}
+            {kind === '武器' && (
+              <Select<EnhancedArtMode>
+                label=""
+                placeholder="强化武技"
+                value={enhancedArtFilter}
+                onChange={setEnhancedArtFilter}
+                options={[
+                  { value: 'any', label: '全部强化武技' },
+                  { value: 'has', label: '有强化武技' },
+                  { value: 'none', label: '无强化武技' },
+                ]}
+              />
+            )}
             <Select<string> label="" placeholder="物品位置" value={location} onChange={setLocation}
               options={[{ value: '', label: '背包和仓库' }, { value: 'backpack', label: '背包' },
                 { value: 'storehouse', label: '仓库' }]} />
             <input type="search" aria-label="搜索清理范围"
-              placeholder={kind === '魂核' ? '搜索魂核或星号词条' : '名称、恩宠、套装或星号词条'}
+              placeholder={kind === '魂核' ? '搜索魂核或星号词条' : kind === '武器' ? '名称、恩宠、强化武技或星号' : '名称、恩宠、套装或星号词条'}
               value={search} onChange={e => setSearch(e.target.value)} />
             {hasRangeFilter && (
               <button type="button" className="quiet sm" onClick={resetRange}>
@@ -673,7 +798,7 @@ export const QuickCleanupDialog = ({
               )}
             </div>
           </div>
-          <div ref={list} className="qc-list">
+          <div ref={list} className="qc-list" style={isUpdatingPreview ? { opacity: 0.72 } : undefined}>
             {shown.map(({ group, rows }) => (
               <PreviewGroup
                 key={group.key}

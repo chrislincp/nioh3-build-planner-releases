@@ -91,6 +91,8 @@ export interface BuildDraft {
   ninja: Partial<Record<EquipSlotKey, number>>; // item.uid
   samuraiScrollKey: string | null; // `scrolls:${slot_index}:${uid}`
   ninjaScrollKey: string | null; // `scrolls:${slot_index}:${uid}`
+  samuraiGuardianSpiritId?: number | null;
+  ninjaGuardianSpiritId?: number | null;
   soulCores: Partial<Record<SoulCoreSlotKey, number>>; // item.uid
   /** 4 shortcut pages × 4 slots = 16 slots (item/jutsu name only, no count) */
   shortcuts: (string | null)[][];
@@ -172,6 +174,8 @@ export function createEmptyDraft(name = '新建配装方案'): BuildDraft {
     ninja: {},
     samuraiScrollKey: null,
     ninjaScrollKey: null,
+    samuraiGuardianSpiritId: null,
+    ninjaGuardianSpiritId: null,
     soulCores: {},
     shortcuts: defaultShortcuts(),
     levelLimit: null,
@@ -273,6 +277,8 @@ export function createDraftFromNativeSet(set: NativeEquipmentSet, items: Invento
   const draft = createEmptyDraft(name);
   if (set.attributes) draft.attributes = defaultAttributes(set.attributes);
   if (set.shortcuts) draft.shortcuts = set.shortcuts.map((page) => [...page]);
+  draft.samuraiGuardianSpiritId = set.samurai_guardian_spirit_id ?? null;
+  draft.ninjaGuardianSpiritId = set.ninja_guardian_spirit_id ?? null;
   const byUid = new Map<number, InventoryItem>();
   const scrollByUid = new Map<number, InventoryItem>();
   for (const it of items) {
@@ -345,6 +351,10 @@ function normalizeDraft(raw: Record<string, unknown>): BuildDraft {
     samuraiScrollKey:
       typeof raw.samuraiScrollKey === 'string' ? raw.samuraiScrollKey : legacyScroll,
     ninjaScrollKey: typeof raw.ninjaScrollKey === 'string' ? raw.ninjaScrollKey : null,
+    samuraiGuardianSpiritId:
+      typeof raw.samuraiGuardianSpiritId === 'number' ? raw.samuraiGuardianSpiritId : null,
+    ninjaGuardianSpiritId:
+      typeof raw.ninjaGuardianSpiritId === 'number' ? raw.ninjaGuardianSpiritId : null,
     soulCores:
       raw.soulCores && typeof raw.soulCores === 'object'
         ? (raw.soulCores as Partial<Record<SoulCoreSlotKey, number>>)
@@ -366,6 +376,8 @@ export function planStatus({ draft, saved }: BuildPlan) {
     draft.name === saved.name && draft.note === saved.note &&
     draft.levelLimit === saved.levelLimit &&
     draft.samuraiScrollKey === saved.samuraiScrollKey && draft.ninjaScrollKey === saved.ninjaScrollKey &&
+    (draft.samuraiGuardianSpiritId ?? null) === (saved.samuraiGuardianSpiritId ?? null) &&
+    (draft.ninjaGuardianSpiritId ?? null) === (saved.ninjaGuardianSpiritId ?? null) &&
     STYLE_EQUIP_SLOTS.every(({ key }) =>
       draft.samurai[key] === saved.samurai[key] && draft.ninja[key] === saved.ninja[key]) &&
     SOUL_CORE_SLOTS.every(({ key }) => draft.soulCores[key] === saved.soulCores[key]) &&
@@ -452,7 +464,23 @@ export function loadBuildLibrary(scope?: string): BuildLibrary | null {
   }
 }
 
-// 全局方案没有角色归属。沿用加点、快捷栏和备注，旧物品即使 UID 相同也须重选。
+export function savedOnlyLibrary(library: BuildLibrary): BuildLibrary {
+  const plans = library.plans
+    .filter((p): p is { draft: BuildDraft; saved: BuildDraft } => p.saved !== null)
+    .map((p) => ({ draft: p.saved, saved: p.saved }));
+  const activeId = plans.some((p) => p.draft.id === library.activeId)
+    ? library.activeId
+    : (plans[0]?.draft.id ?? '');
+  return { plans, activeId };
+}
+
+export function loadSavedBuildLibrary(scope?: string): BuildLibrary | null {
+  const loaded = loadBuildLibrary(scope);
+  return loaded ? savedOnlyLibrary(loaded) : null;
+}
+
+// 全局方案没有角色归属。仅列出曾经真正「保存」过的旧版/离线方案（不含未保存临时草稿）；
+// 沿用加点、快捷栏和备注，旧物品即使 UID 相同也须重选。
 export function importableBuilds(current: BuildPlan[]) {
   const ids = new Set(current.map(p => p.draft.id));
   const missing = (slots: BuildDraft['samurai'] | BuildDraft['soulCores']) =>
@@ -463,9 +491,22 @@ export function importableBuilds(current: BuildPlan[]) {
     samuraiScrollKey: draft.samuraiScrollKey ? 'missing' : null,
     ninjaScrollKey: draft.ninjaScrollKey ? 'missing' : null,
   });
-  return (loadBuildLibrary()?.plans ?? []).filter(p => !ids.has(p.draft.id)).map(({ draft, saved }) => ({
-    draft: unbound(draft), saved: saved && unbound(saved),
-  }));
+  return (loadBuildLibrary()?.plans ?? [])
+    .filter((p): p is { draft: BuildDraft; saved: BuildDraft } => p.saved !== null && !ids.has(p.saved.id))
+    .map(({ saved }) => {
+      const clean = unbound(saved);
+      return { draft: clean, saved: clean };
+    });
+}
+
+export function clearLegacyBuilds(): boolean {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(LEGACY_KEY);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function saveBuildLibrary(library: BuildLibrary, scope?: string): boolean {

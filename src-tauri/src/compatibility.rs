@@ -521,6 +521,9 @@ mod tests {
             initial_attributes: [5; 7],
             amrita: None,
             max_reachable_level: 1,
+            samurai_guardian_spirit_id: None,
+            ninja_guardian_spirit_id: None,
+            guardian_spirits: Vec::new(),
         });
         s.native_sets.clear();
         s.anchors.onmyo_box_offset = Some(123);
