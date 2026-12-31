@@ -1,6 +1,6 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { Button, Dialog, Input } from '@chrislincp/air-ui';
+import { useState } from 'react';
 import type { TemplateScope } from '../types';
-import { Dialog } from './Dialog';
 import { Select } from './Select';
 import { describeFilters, type WarehouseFilters, type WarehouseTemplate } from './warehouseFilters';
 
@@ -15,17 +15,10 @@ interface SaveTemplateDialogProps {
 export const SaveTemplateDialog = ({
   templates, scope, filters, onSave, onClose,
 }: SaveTemplateDialogProps) => {
-  const dialog = useRef<HTMLDialogElement>(null);
   const [targetId, setTargetId] = useState('');
   const [name, setName] = useState('');
   const [saveError, setSaveError] = useState(false);
   const target = templates.find((tpl) => tpl.id === targetId);
-
-  useLayoutEffect(() => {
-    const node = dialog.current!;
-    node.showModal();
-    return () => node.close();
-  }, []);
 
   const changeTarget = (id: string) => {
     const existing = templates.find((tpl) => tpl.id === id);
@@ -46,7 +39,7 @@ export const SaveTemplateDialog = ({
   };
 
   return (
-    <Dialog ref={dialog} className="panel" aria-labelledby="save-template-title" onDismiss={onClose}>
+    <Dialog open hideCloseButton className="panel" ariaLabel="将当前筛选存为模板" onClose={onClose}>
       <h2 id="save-template-title">将当前筛选存为模板</h2>
       <form className="template-form" onSubmit={(event) => {
         event.preventDefault();
@@ -63,13 +56,9 @@ export const SaveTemplateDialog = ({
             onChange={changeTarget}
           />
         )}
-        <label className="field">
-          模板名称
-          <input
-            placeholder="例如：稻荷星号防具"
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-          />
+        <label className="air-field">
+          <span className="air-field__label">模板名称</span>
+          <Input size="sm" placeholder="例如：稻荷星号防具" value={name} onChange={e => setName(e.target.value)} />
         </label>
         <div className="template-summary">
           <strong>
@@ -80,10 +69,10 @@ export const SaveTemplateDialog = ({
         </div>
         {saveError && <div role="alert" className="danger-box">保存失败，请检查本地存储空间。</div>}
         <div className="template-actions">
-          <button type="button" onClick={onClose}>取消</button>
-          <button type="submit" className="primary" disabled={!name.trim()}>
+          <Button onClick={onClose}>取消</Button>
+          <Button variant="primary" type="submit" disabled={!name.trim()}>
             {target ? '确认覆盖' : '保存模板'}
-          </button>
+          </Button>
         </div>
       </form>
     </Dialog>

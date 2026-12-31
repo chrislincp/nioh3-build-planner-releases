@@ -1,7 +1,6 @@
-import { useLayoutEffect, useRef } from 'react';
+import { Button, Dialog } from '@chrislincp/air-ui';
 import type { LoadedSnapshotPayload, ProfileChoice } from '../types';
 import { loadBuildLibrary } from '../storage/builds';
-import { Dialog } from './Dialog';
 
 export function saveKind(live: boolean | undefined, backup: boolean) {
   return live ? 'Steam 活动档' : backup ? '独立副本' : '手动存档';
@@ -15,7 +14,7 @@ export const SaveTarget = ({ save }: { save: LoadedSnapshotPayload }) => (
 );
 
 export type SessionAction =
-  | { kind: 'discard'; path?: string; action: () => void }
+  | { kind: 'discard'; pendingDraft: boolean; path?: string; action: () => void }
   | { kind: 'profile'; choice: ProfileChoice; select: (scope: string | null) => void };
 
 interface SessionDialogProps {
@@ -25,22 +24,17 @@ interface SessionDialogProps {
 }
 
 export const SaveSessionDialog = ({ action, count, onDismiss }: SessionDialogProps) => {
-  const ref = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const dialog = ref.current!;
-    dialog.showModal();
-    return () => dialog.close();
-  }, []);
   return (
-    <Dialog ref={ref} className="panel session-dialog" onDismiss={onDismiss}>
+    <Dialog open hideCloseButton ariaLabel="存档操作确认" className="panel session-dialog" onClose={onDismiss}>
       {action.kind === 'discard' ? (
         <>
           <h2>{action.path ? '切换或重读存档' : '关闭当前存档'}</h2>
           {action.path && <div className="candidate-path">{action.path}</div>}
-          <p>继续后将撤销 {count} 项暂存修改。取消可返回当前存档。</p>
-          <div className="session-actions">
-            <button onClick={onDismiss}>取消</button>
-            <button className="primary" onClick={action.action}>撤销暂存并继续</button>
+          {action.pendingDraft && <p className="danger-box">本地方案保存失败，继续将丢失未保存的修改。可取消并回工坊重试保存。</p>}
+          {count > 0 && <p>继续后将撤销 {count} 项暂存修改。取消可返回当前存档。</p>}
+          <div className="session-actions" data-air-density="default">
+            <Button onClick={onDismiss}>取消</Button>
+            <Button variant="primary" onClick={action.action}>{action.pendingDraft ? '丢弃修改并继续' : '撤销暂存并继续'}</Button>
           </div>
         </>
       ) : (
@@ -69,15 +63,15 @@ export const SaveSessionDialog = ({ action, count, onDismiss }: SessionDialogPro
                       {plans?.length ? ' · ' + plans[0].draft.name : ''}
                     </div>
                   </div>
-                  <button className="sm" onClick={() => action.select(profile.scope)}>沿用资料</button>
+                  <Button size="sm" onClick={() => action.select(profile.scope)}>沿用资料</Button>
                 </div>
               );
             })}
           </div>
           <p className="page-desc">配装、模板、清理规则、锁定记录和备份按角色独立保存。选择资料不会修改游戏文件。</p>
-          <div className="session-actions">
-            <button onClick={onDismiss}>取消</button>
-            <button className="primary" onClick={() => action.select(null)}>新建独立资料</button>
+          <div className="session-actions" data-air-density="default">
+            <Button onClick={onDismiss}>取消</Button>
+            <Button variant="primary" onClick={() => action.select(null)}>新建独立资料</Button>
           </div>
         </>
       )}

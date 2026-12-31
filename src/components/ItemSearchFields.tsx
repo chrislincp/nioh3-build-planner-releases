@@ -1,5 +1,5 @@
+import { Checkbox, SearchInput, SegmentedControl } from '@chrislincp/air-ui';
 import { useMemo } from 'react';
-import { Search } from 'lucide-react';
 import type { SoulCoreSlotKey } from '../storage/builds';
 import { soulTalismanLabels } from '../storage/soulCores';
 import type { CodexPayload, InventoryItem, TemplateScope } from '../types';
@@ -166,7 +166,7 @@ export function ItemSearchFields({
           selected={selectedGraces}
           onSelectedChange={(selectedGraces) => update({ selectedGraces })}
           options={graceOptions}
-          placeholder="搜索并选择恩宠或套装…"
+          placeholder="搜索恩宠或套装…"
           emptyLabel="无匹配恩宠或套装"
         />
       )}
@@ -174,59 +174,47 @@ export function ItemSearchFields({
       <MultiSelectCombobox
         label="特殊词条"
         logicHint={
-          <span className="segmented effect-match-mode" role="group" aria-label="词条匹配方式">
-            {[true, false].map((matchAnyEffect) => (
-              <button
-                key={String(matchAnyEffect)}
-                type="button"
-                aria-pressed={search.matchAnyEffect === matchAnyEffect}
-                onClick={() => update({ matchAnyEffect })}
-              >
-                {matchAnyEffect ? '任一命中' : '同时满足'}
-              </button>
-            ))}
-          </span>
+          <SegmentedControl
+            size="sm"
+            ariaLabel="词条匹配方式"
+            value={search.matchAnyEffect ? 'any' : 'all'}
+            onChange={value => update({ matchAnyEffect: value === 'any' })}
+            options={[
+              { value: 'any', label: '任一命中' },
+              { value: 'all', label: '同时满足' },
+            ]}
+          />
         }
         selected={selectedEffects}
         onSelectedChange={(selectedEffects) => update({ selectedEffects })}
         options={effectOptions}
-        placeholder="搜索并选择词条…"
+        placeholder="搜索词条…"
         emptyLabel="无匹配词条"
       />
 
-      <label
-        className="star-filter-row"
+      <div className="star-filter-row"
         data-checked={effectStarOnly || search.effectNormalOnly ? 'true' : undefined}
         data-active={(effectStarOnly || search.effectNormalOnly) && selectedEffects.length > 0 ? 'true' : undefined}
-        title={search.effectNormalOnly ? '旧模板限定非星号词条，取消勾选可解除限制' : '勾选后，上方「特殊词条」仅匹配带 ★ 的星号词条'}
-      >
-        <span className="star-filter-row-main">
-          <input
-            type="checkbox"
-            checked={effectStarOnly || Boolean(search.effectNormalOnly)}
-            onChange={(e) => update({ effectStarOnly: e.target.checked, effectNormalOnly: false })}
-          />
-          <span>{search.effectNormalOnly ? '仅搜普通词条' : '★ 仅搜星号词条'}</span>
-        </span>
-        {selectedEffects.length === 0 && (
-          <span className="star-filter-row-hint">选词条后生效</span>
-        )}
-      </label>
+        title={search.effectNormalOnly ? '旧模板限定非星号词条，取消勾选可解除限制' : '勾选后，上方「特殊词条」仅匹配带 ★ 的星号词条'}>
+        <Checkbox
+          size="sm"
+          checked={effectStarOnly || Boolean(search.effectNormalOnly)}
+          onChange={checked => update({ effectStarOnly: checked, effectNormalOnly: false })}
+          label={search.effectNormalOnly ? '仅搜普通词条' : '★ 仅搜星号词条'}
+        />
+        {selectedEffects.length === 0 && <span className="star-filter-row-hint">选词条后生效</span>}
+      </div>
 
-      <label className="field item-name-search">
-        名称搜索
-        <div style={{ position: 'relative' }}>
-          <Search
-            size={14}
-            style={{ position: 'absolute', left: 9, top: 10, color: 'var(--subtle)', pointerEvents: 'none' }}
-          />
-          <input
-            style={{ width: '100%', paddingLeft: 28 }}
-            placeholder={scope === 'soul_cores' ? '搜魂核名或符名…' : scope === 'scrolls' ? '搜绘卷名…' : '搜装备名（如 童子切 八尺琼）'}
-            value={nameSearch}
-            onChange={(e) => update({ nameSearch: e.target.value })}
-          />
-        </div>
+      <label className="air-field item-name-search">
+        <span className="air-field__label">名称搜索</span>
+        <SearchInput
+          size="sm"
+          placeholder={
+            scope === 'soul_cores' ? '搜魂核名或符名…' : scope === 'scrolls' ? '搜绘卷名…' : '搜装备名…'
+          }
+          value={nameSearch}
+          onChange={e => update({ nameSearch: e.target.value })}
+        />
       </label>
     </>
   );

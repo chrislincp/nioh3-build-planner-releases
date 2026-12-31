@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Badge, Button, Checkbox, Dialog, SearchInput, Table, Tabs } from '@chrislincp/air-ui';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -6,7 +7,6 @@ import {
   Loader2,
   Lock,
   Play,
-  Search,
   Sparkles,
   Square,
   Unlock,
@@ -18,7 +18,10 @@ import {
   inspectEquipmentPlanner,
   planEquipmentGraceRoute,
 } from '../api';
-import { Dialog } from './Dialog';
+import { PlannerFeedback, effectText } from './PlannerFeedback';
+import { PlannerWarning } from './PlannerWarning';
+import { EffectLink } from './EffectInfo';
+import './plannerDialog.css';
 import type {
   EquipmentGracePlanResponse,
   EquipmentInspectPayload,
@@ -28,13 +31,13 @@ import type {
 interface EquipmentPlannerDialogProps {
   item: InventoryItem;
   initialTargetGraceName?: string;
+  initialToughness?: boolean;
   onClose: () => void;
 }
 
 type ModalTab = 'grace' | 'ordinary';
 
-export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }: EquipmentPlannerDialogProps) => {
-  const dialog = useRef<HTMLDialogElement>(null);
+export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, initialToughness, onClose }: EquipmentPlannerDialogProps) => {
   const [inspect, setInspect] = useState<EquipmentInspectPayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -51,12 +54,6 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
   const [planError, setPlanError] = useState<string | null>(null);
   const [graceResult, setGraceResult] = useState<EquipmentGracePlanResponse | null>(null);
 
-  useLayoutEffect(() => {
-    const node = dialog.current!;
-    node.showModal();
-    return () => node.close();
-  }, []);
-
   useEffect(() => {
     let alive = true;
     setLoadError(null);
@@ -68,8 +65,11 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
         if (!alive) return;
         setInspect(payload);
         const canGrace = payload.grace_info?.status === 'preview';
-        setTab(canGrace ? 'grace' : 'ordinary');
-        const firstEditable = payload.slots.find((s) => s.editable_ordinary)?.slot ?? null;
+        setTab(canGrace && !initialToughness ? 'grace' : 'ordinary');
+        setOrdinaryQuery(initialToughness ? '坚忍度' : '');
+        const toughnessSlot = initialToughness ? payload.slots.find(s => s.editable_ordinary &&
+          s.temper_options.some(o => o.group_key === 60609))?.slot : undefined;
+        const firstEditable = toughnessSlot ?? payload.slots.find((s) => s.editable_ordinary)?.slot ?? null;
         setSelectedOrdinarySlot(firstEditable);
         // Default: open 1st editable ordinary slot so user can break cycles immediately if needed, or let them toggle
         const defaultAllowed = firstEditable != null ? [firstEditable] : [];
@@ -105,7 +105,7 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
       alive = false;
       void cancelEquipmentPlan();
     };
-  }, [item, initialTargetGraceName]);
+  }, [item, initialTargetGraceName, initialToughness]);
 
   const toggleAllowedSlot = (slot: number) => {
     setAllowedOrdinarySlots((prev) =>
@@ -170,10 +170,11 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
 
   return (
     <Dialog
-      ref={dialog}
+      open
+      hideCloseButton
       className="panel scroll-planner-dialog"
-      aria-labelledby="equip-planner-title"
-      onDismiss={() => {
+      ariaLabel="装备洗词条"
+      onClose={() => {
         void cancelEquipmentPlan();
         onClose();
       }}
@@ -184,46 +185,58 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
           <h2 id="equip-planner-title" className={`r-text-${Math.min(5, item.rarity)}`}>
             锻造铺洗词条规划 · {item.name}
           </h2>
-          <span className="tag" data-tone="muted">
+          <Badge tone="neutral">
             Lv.{item.level}{item.plus_value > 0 ? ` (+${item.plus_value})` : ''}
-          </span>
+          </Badge>
           {inspect?.grace_info && (
-            <span className="tag" data-tone="accent">
-              当前：{inspect.grace_info.current.name}
-            </span>
+            <Badge tone="accent">
+              当前：<EffectLink setName={inspect.grace_info.current.name}>{inspect.grace_info.current.name}</EffectLink>
+            </Badge>
           )}
           {inspect?.grace_info?.next_offer && (
-            <span className="tag" data-tone="brass">
-              下个候选：{inspect.grace_info.next_offer.name}
-            </span>
+            <Badge tone="gold">
+              下个候选：<EffectLink setName={inspect.grace_info.next_offer.name}>{inspect.grace_info.next_offer.name}</EffectLink>
+            </Badge>
           )}
+          <PlannerFeedback module="装备观星" item={item} details={() => {
+            if (!inspect) return ['未读到候选'];
+            if (tab === 'ordinary' && !activeOrdinarySlotObj) return ['无可加工的普通槽位'];
+            if (tab === 'ordinary' && activeOrdinarySlotObj) return [
+              '普通词条加工池 · 槽' + (activeOrdinarySlotObj.slot + 1),
+              '可选词条　' + (activeOrdinarySlotObj.temper_options.map(effectText).join('、') || '无'),
+            ];
+            const grace = inspect.grace_info;
+            const target = grace?.targets.find(g => g.effect_id === selectedGraceId);
+            return [
+              '当前恩宠　' + (grace?.current.name ?? '无'),
+              '下个候选　' + (grace?.next_offer?.name ?? '无'),
+              '直洗顺序　' + (grace?.direct_sequence.map(g => g.name).join(' → ') || '无'),
+              '目标恩宠　' + (target?.name ?? '未选择'),
+              '允许加工的普通槽位　' + (allowedOrdinarySlots.map(i => i + 1).join('、') || '无'),
+              '含秘传书词条　' + (includeManuals ? '是' : '否'),
+              planError ? '规划失败' : graceResult?.message ?? '',
+              ...(!planError && graceResult ? graceResult.moves.map(m =>
+                m.step + '. 槽' + (m.slot + 1) + ' → ' + m.effect_name + m.formatted_value +
+                ' · 下个恩宠 ' + (m.next_grace_offer ?? '无')) : []),
+            ];
+          }} />
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           {hasGraceSection && (
-            <div className="segmented" role="tablist" aria-label="装备洗练模式">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'grace'}
-                aria-pressed={tab === 'grace'}
-                onClick={() => setTab('grace')}
-              >
-                <Sparkles size={12} /> 恩宠洗练路径
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === 'ordinary'}
-                aria-pressed={tab === 'ordinary'}
-                onClick={() => setTab('ordinary')}
-              >
-                <Wrench size={12} /> 普通词条加工池
-              </button>
-            </div>
+            <Tabs
+              size="sm"
+              ariaLabel="装备洗练模式"
+              value={tab}
+              onChange={setTab}
+              items={[
+                { value: 'grace', icon: <Sparkles size={12} />, label: '恩宠洗练路径' },
+                { value: 'ordinary', icon: <Wrench size={12} />, label: '普通词条加工池' },
+              ]}
+            />
           )}
-          <button
-            type="button"
-            className="quiet sm"
+          <Button
+            size="sm"
+            variant="ghost"
             aria-label="关闭装备洗词条规划"
             onClick={() => {
               void cancelEquipmentPlan();
@@ -231,10 +244,11 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
             }}
           >
             <X size={16} />
-          </button>
+          </Button>
         </div>
       </div>
 
+      <PlannerWarning feature="equipment" />
       {loadError ? (
         <div className="danger-box" style={{ margin: '0.8rem 0' }}>
           <AlertTriangle size={14} style={{ verticalAlign: -2, marginRight: 6 }} />
@@ -256,14 +270,12 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
           <div className="scroll-planner-left">
             <section className="scroll-planner-card scroll-slots-compact-card">
               <div className="section-head" style={{ marginBottom: 0 }}>
-                <span>槽位保护（解锁普通槽用于跳循环）</span>
-                <span style={{ fontSize: '0.71rem', color: 'var(--subtle)', fontVariantNumeric: 'tabular-nums' }}>
-                  Seed 0x{inspect.item_seed.toString(16).toUpperCase().padStart(8, '0')}
-                </span>
+                <span>槽位保护（放开普通槽可刷新候选）</span>
               </div>
               <div className="scroll-slot-compact-list">
                 {inspect.slots.map((sl) => {
                   const allowed = allowedOrdinarySlots.includes(sl.slot);
+                  const setLinkName = sl.role === 'grace' || sl.role === 'set' ? sl.name : undefined;
                   return (
                     <div
                       key={sl.slot}
@@ -281,21 +293,29 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
                         title={`${sl.name}${sl.formatted_value ? ` ${sl.formatted_value}` : ''}`}
                       >
                         {sl.role === 'star' ? '★' : ''}
-                        {sl.name}
+                        <EffectLink prefix={sl.group_key} setName={setLinkName} value={sl.formatted_value}>{sl.name}</EffectLink>
                       </span>
                       {sl.formatted_value && (
                         <strong className="scroll-slot-val">{sl.formatted_value}</strong>
                       )}
                       {sl.editable_ordinary ? (
-                        <button
-                          type="button"
-                          className={`quiet sm scroll-prot-icon${!allowed ? ' is-protected' : ''}`}
-                          title={allowed ? '允许加工改动以跳循环（点击改为保护）' : '已保护不动（点击允许改动变种子）'}
+                        <Button
+                          className="item-toggle"
+                          size="xs"
+                          variant={allowed ? 'ghost' : 'subtle'}
+                          iconOnly
+                          aria-label={allowed ? '保护此槽' : '允许借用此槽刷新候选'}
+                          title={allowed ? '允许借用此槽刷新候选（点击改为保护）' : '已保护不动（点击允许借用此槽）'}
                           aria-pressed={!allowed}
-                          onClick={() => toggleAllowedSlot(sl.slot)}
+                          disabled={planning}
+                          onClick={() => {
+                            setGraceResult(null);
+                            setPlanError(null);
+                            toggleAllowedSlot(sl.slot);
+                          }}
                         >
                           {allowed ? <Unlock size={11} /> : <Lock size={11} />}
-                        </button>
+                        </Button>
                       ) : (
                         <span className="scroll-slot-badge">{roleBadge(sl.role)}</span>
                       )}
@@ -308,24 +328,25 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
             <section className="scroll-planner-card scroll-target-card">
               <div className="section-head" style={{ marginBottom: 0 }}>
                 <span>目标恩宠（32 种可洗恩宠）</span>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: '0.72rem', color: 'var(--muted)', cursor: 'pointer' }}>
-                  <input
-                    type="checkbox"
-                    checked={includeManuals}
-                    onChange={(e) => setIncludeManuals(e.target.checked)}
-                  />
-                  含秘传书词条
-                </label>
-              </div>
-              <div className="scroll-search-box">
-                <Search size={13} style={{ color: 'var(--subtle)', flex: 'none' }} />
-                <input
-                  type="search"
-                  placeholder="搜索目标恩宠（如：素盏、天照、稻荷…）"
-                  value={graceQuery}
-                  onChange={(e) => setGraceQuery(e.target.value)}
+                <Checkbox
+                  size="sm"
+                  checked={includeManuals}
+                  disabled={planning}
+                  onChange={next => {
+                    setGraceResult(null);
+                    setPlanError(null);
+                    setIncludeManuals(next);
+                  }}
+                  label="含秘传书词条"
                 />
               </div>
+              <SearchInput
+                size="sm"
+                type="search"
+                placeholder="搜索目标恩宠…"
+                value={graceQuery}
+                onChange={e => setGraceQuery(e.target.value)}
+              />
               <div className="scroll-pool-list">
                 {filteredGraces.map((gr) => {
                   const isCurrent = gr.effect_id === inspect.grace_info?.current.effect_id;
@@ -334,21 +355,36 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
                     (s) => s.effect_id === gr.effect_id,
                   );
                   return (
-                    <button
+                    <div
                       key={gr.effect_id}
-                      type="button"
-                      className={`scroll-pool-item${active ? ' is-selected' : ''}`}
-                      onClick={() => setSelectedGraceId(gr.effect_id)}
+                      className={`scroll-pool-item planner-grace-row${active ? ' is-selected' : ''}`}
                     >
-                      <span className="affix-grace">{gr.name}</span>
-                      <span className="scroll-pool-meta">
-                        {isCurrent
-                          ? '当前'
-                          : directIdx != null && directIdx > 0
-                            ? `直洗 ${directIdx} 步`
-                            : '需改普通槽'}
+                      <button
+                        type="button"
+                        className="planner-grace-pick"
+                        aria-pressed={active}
+                        disabled={planning}
+                        onClick={() => {
+                          if (selectedGraceId !== gr.effect_id) {
+                            setGraceResult(null);
+                            setPlanError(null);
+                            setSelectedGraceId(gr.effect_id);
+                          }
+                        }}
+                      >
+                        <span className="affix-grace">{gr.name}</span>
+                        <span className="scroll-pool-meta">
+                          {isCurrent
+                            ? '当前'
+                            : directIdx != null && directIdx > 0
+                              ? `直洗 ${directIdx} 步`
+                              : '需借普通槽'}
+                        </span>
+                      </button>
+                      <span className="planner-grace-info">
+                        <EffectLink setName={gr.name}>效果</EffectLink>
                       </span>
-                    </button>
+                    </div>
                   );
                 })}
               </div>
@@ -356,26 +392,25 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
 
             <div className="scroll-plan-controls">
               <span style={{ fontSize: '0.75rem', color: 'var(--muted)' }}>
-                已开放 {allowedOrdinarySlots.length} 个普通槽变种子
+                可借用 {allowedOrdinarySlots.length} 个普通槽刷新候选
               </span>
               {planning ? (
-                <button type="button" className="danger sm" onClick={() => void cancelEquipmentPlan()}>
-                  <Square size={12} /> 取消搜索
-                </button>
+                <Button variant="danger" onClick={() => void cancelEquipmentPlan()}>
+                  <Square size={13} /> 取消推演
+                </Button>
               ) : (
-                <button
-                  type="button"
-                  className="primary"
+                <Button
+                  variant="primary"
                   disabled={selectedGraceId == null || inspect.grace_info.status !== 'preview'}
                   onClick={runGracePlan}
                 >
-                  <Play size={13} /> 计算最短路径
-                </button>
+                  <Play size={13} /> 计算最短步骤
+                </Button>
               )}
             </div>
           </div>
 
-          {/* Right Column: Direct Grace Sequence & Shortest BFS Route */}
+          {/* Right Column: Direct Grace Sequence & Shortest Route */}
           <div className="scroll-planner-right">
             {inspect.grace_info.status !== 'preview' && (
               <div className="danger-box">
@@ -387,31 +422,22 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
             {inspect.grace_info.direct_sequence.length > 0 && (
               <section className="scroll-planner-card" style={{ flex: 'none' }}>
                 <div className="section-head" style={{ marginBottom: '0.45rem' }}>
-                  <span>不改普通词条 · 直洗恩宠序列</span>
+                  <span>不改普通词条 · 直接洗出的恩宠顺序</span>
                   {inspect.grace_info.cycle_start != null && (
-                    <span className="tag" data-tone="muted">
-                      第 {inspect.grace_info.cycle_start + 1} 项起循环（周期{' '}
-                      {inspect.grace_info.direct_sequence.length - inspect.grace_info.cycle_start}）
-                    </span>
+                    <Badge tone="neutral">
+                      第 {inspect.grace_info.cycle_start + 1} 项起循环（每轮{' '}
+                      {inspect.grace_info.direct_sequence.length - inspect.grace_info.cycle_start} 种）
+                    </Badge>
                   )}
                 </div>
                 <div className="grace-chain-wrap">
                   {inspect.grace_info.direct_sequence.map((gr, idx) => (
                     <span key={`${gr.effect_id}-${idx}`} className="grace-chain-node">
                       {idx > 0 && <ArrowRight size={11} style={{ color: 'var(--subtle)' }} />}
-                      <span
-                        className={`tag${idx === 0 ? '' : ''}`}
-                        data-tone={
-                          selectedGraceId === gr.effect_id
-                            ? 'success'
-                            : idx === 0
-                              ? 'accent'
-                              : 'muted'
-                        }
-                      >
+                      <Badge tone={selectedGraceId === gr.effect_id ? 'success' : idx === 0 ? 'accent' : 'neutral'}>
                         {idx > 0 ? `${idx}. ` : '现: '}
-                        {gr.name}
-                      </span>
+                        <EffectLink setName={gr.name}>{gr.name}</EffectLink>
+                      </Badge>
                     </span>
                   ))}
                 </div>
@@ -429,26 +455,26 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
               <div className="scroll-planner-empty scroll-planner-loading" role="status" aria-live="polite">
                 <Loader2 size={26} className="scroll-spinner" />
                 <div style={{ fontWeight: 600, color: 'var(--text-strong)' }}>
-                  正在 BFS 搜索最短恩宠洗练路径…
+                  正在推演最短恩宠洗练步骤…
                 </div>
                 <div style={{ fontSize: '0.78rem', color: 'var(--subtle)' }}>
-                  允许改动 {allowedOrdinarySlots.length} 个普通槽（后台线程计算中）
+                  可借用 {allowedOrdinarySlots.length} 个普通槽，请稍候…
                 </div>
-                <button
-                  type="button"
-                  className="danger sm"
+                <Button
+                  size="sm"
+                  variant="danger"
                   style={{ marginTop: 6 }}
                   onClick={() => void cancelEquipmentPlan()}
                 >
-                  <Square size={12} /> 取消搜索
-                </button>
+                  <Square size={12} /> 取消推演
+                </Button>
               </div>
             ) : !graceResult ? (
               <div className="scroll-planner-empty">
                 <Sparkles size={22} style={{ color: 'var(--accent)', opacity: 0.75 }} />
-                <div>在左侧选择目标恩宠后点击「计算最短路径」</div>
+                <div>在左侧选择目标恩宠后点击「计算最短步骤」</div>
                 <div style={{ fontSize: '0.78rem', color: 'var(--subtle)', maxWidth: 440 }}>
-                  如果目标恩宠不在上方直洗循环里，在左侧解锁 1 个可加工的普通词条槽，系统会自动算出「先改哪条普通词条变种子 → 再接候选恩宠」的最短步骤。
+                  如果目标恩宠不在上方直洗顺序里，在左侧放开 1 个可加工的普通槽，系统会自动算出「先改哪条普通词条刷新候选 → 再洗出目标恩宠」的最短步骤。
                 </div>
               </div>
             ) : graceResult.status !== 'found' ? (
@@ -465,12 +491,9 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
                 <div className="protect-box" style={{ marginBottom: 4 }}>
                   <CheckCircle2 size={14} style={{ verticalAlign: -2, marginRight: 6, color: 'var(--success)' }} />
                   <strong>{graceResult.message}</strong>
-                  <span style={{ marginLeft: 8, fontSize: '0.74rem', color: 'var(--subtle)' }}>
-                    （搜索 {graceResult.expanded_states.toLocaleString()} 状态）
-                  </span>
                 </div>
                 <div className="scroll-steps-table-wrap">
-                  <table className="scroll-steps-table">
+                  <Table compact sticky className="scroll-steps-table">
                     <thead>
                       <tr>
                         <th style={{ width: '4.4rem' }}>步次</th>
@@ -484,28 +507,31 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
                         <tr key={mv.step}>
                           <td><strong>第 {mv.step} 步</strong></td>
                           <td>
-                            <span
-                              className="tag"
-                              data-tone={mv.action_kind === 'grace' ? 'accent' : 'brass'}
-                            >
+                            <Badge tone={mv.action_kind === 'grace' ? 'accent' : 'gold'}>
                               {mv.action_kind === 'grace' ? '洗恩宠' : '改普通词条'}
-                            </span>
+                            </Badge>
                           </td>
                           <td>
                             <span style={{ fontWeight: 600 }}>
                               槽{mv.slot + 1} →{' '}
                               <span className={mv.action_kind === 'grace' ? 'affix-grace' : undefined}>
-                                {mv.effect_name}
+                                {mv.action_kind === 'grace' ? (
+                                  <EffectLink setName={mv.effect_name}>{mv.effect_name}</EffectLink>
+                                ) : (
+                                  mv.effect_name
+                                )}
                               </span>
                               {mv.formatted_value ? ` ${mv.formatted_value}` : ''}
                             </span>
                           </td>
                           <td>
                             <div style={{ fontSize: '0.78rem' }}>
-                              当前：<strong className="affix-grace">{mv.current_grace_name}</strong>
+                              当前：<strong className="affix-grace">
+                                <EffectLink setName={mv.current_grace_name}>{mv.current_grace_name}</EffectLink>
+                              </strong>
                               {mv.next_grace_offer && (
                                 <span style={{ color: 'var(--muted)' }}>
-                                  {' '}· 下个候选：{mv.next_grace_offer}
+                                  {' '}· 下个候选：<EffectLink setName={mv.next_grace_offer}>{mv.next_grace_offer}</EffectLink>
                                 </span>
                               )}
                             </div>
@@ -513,7 +539,7 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
                         </tr>
                       ))}
                     </tbody>
-                  </table>
+                  </Table>
                 </div>
               </>
             )}
@@ -580,15 +606,13 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
                     {filteredOrdinaryOptions.length}/{activeOrdinarySlotObj.temper_options.length}）
                   </span>
                 </div>
-                <div className="scroll-search-box">
-                  <Search size={13} style={{ color: 'var(--subtle)', flex: 'none' }} />
-                  <input
-                    type="search"
-                    placeholder="过滤可加工词条名…"
-                    value={ordinaryQuery}
-                    onChange={(e) => setOrdinaryQuery(e.target.value)}
-                  />
-                </div>
+                <SearchInput
+                  size="sm"
+                  type="search"
+                  placeholder="过滤可加工词条名…"
+                  value={ordinaryQuery}
+                  onChange={e => setOrdinaryQuery(e.target.value)}
+                />
                 <div className="scroll-pool-list" style={{ flex: 1 }}>
                   {filteredOrdinaryOptions.length === 0 ? (
                     <div style={{ padding: '1rem', textAlign: 'center', color: 'var(--subtle)', fontSize: '0.8rem' }}>
@@ -598,15 +622,11 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
                     filteredOrdinaryOptions.map((opt) => (
                       <div key={opt.effect_id} className="scroll-pool-item" style={{ cursor: 'default' }}>
                         <span>
-                          {opt.name}
+                          <EffectLink prefix={opt.group_key} value={opt.formatted_value}>{opt.name}</EffectLink>
                           {opt.requires_manual && (
-                            <span
-                              className="tag"
-                              data-tone={opt.manual_unlocked ? 'success' : 'warning'}
-                              style={{ marginLeft: 6 }}
-                            >
+                            <Badge tone={opt.manual_unlocked ? 'success' : 'warning'} style={{ marginLeft: 6 }}>
                               {opt.manual_unlocked ? '秘传书（已解锁）' : '需秘传书'}
-                            </span>
+                            </Badge>
                           )}
                         </span>
                         <strong className="scroll-pool-meta" style={{ color: 'var(--text-strong)' }}>
@@ -623,8 +643,8 @@ export const EquipmentPlannerDialog = ({ item, initialTargetGraceName, onClose }
       )}
 
       <div className="scroll-planner-foot">
-        <span>规则基线：{inspect?.game_build ?? '待核对'} · 完全离线内置规则</span>
-        <span>纯只读锻造铺加工与恩宠路径规划，不修改装备词条或种子</span>
+        <span>规则版本：{inspect?.game_build ?? '待核对'}</span>
+        <span>仅提供锻造铺操作建议，不会修改你的存档或装备</span>
       </div>
     </Dialog>
   );

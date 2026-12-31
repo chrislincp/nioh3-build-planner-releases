@@ -1,4 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Badge, Button, Checkbox, Input, SegmentedControl } from '@chrislincp/air-ui';
+import { buildStatTargets, meetsStatThreshold, statUnitScale, type SelectedTargetChip } from '../storage/statCapTargets';
+import { applyYangCores } from '../storage/soulCores';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -16,19 +19,21 @@ import {
   Zap,
 } from 'lucide-react';
 import { listStatCapTargets, solveStatCapBuild } from '../api';
+import { AGILITY_OPTIONS } from './solverOptions';
 import { MultiSelectCombobox, Select, type SelectOption } from './Select';
+import { EffectLink } from './EffectInfo';
 import { EquipmentPlannerDialog } from './EquipmentPlannerDialog';
 import { ItemSummary } from './ItemSummary';
 import { ScrollPlannerDialog } from './ScrollPlannerDialog';
 import { SoulCorePlannerDialog } from './SoulCorePlannerDialog';
 import {
   buildEnhancedArtOptions,
-  EnhancedArtSelect,
   pruneEnhancedArts,
   WeaponTraitRow,
   type EnhancedArtMode,
 } from './WeaponMark';
-import { scrollStableKey, type BuildDraft } from '../storage/builds';
+import { readSolverArts, solverArtNotice, SolverArtSelect } from './SolverArtSelect';
+import { getUnmetStatReqs, scrollStableKey, type BuildDraft } from '../storage/builds';
 import {
   itemHasMinusOne,
   type AgilityTarget,
@@ -43,16 +48,10 @@ import type {
   StatCapBuildResult,
   StatCapCombatBuff,
   StatCapResponse,
+  StatCapRequest,
   StatCapSlotContribution,
   StatCapTargetOption,
-  StatCapTargetSpec,
 } from '../types';
-
-const AGILITY_OPTIONS: readonly SelectOption<AgilityTarget>[] = [
-  { value: 'any', label: '不限' },
-  { value: 'B', label: 'B 敏 (≤70%)' },
-  { value: 'A', label: 'A 敏 (≤30%)' },
-];
 
 const TOUGHNESS_OPTIONS: readonly SelectOption<ToughnessTarget>[] = [
   { value: 'any', label: '不限' },
@@ -72,11 +71,6 @@ const LOCATION_OPTIONS: readonly SelectOption<SolverLocation>[] = [
   { value: 'backpack', label: '仅背包' },
 ];
 
-const STAT_MODE_OPTIONS: readonly SelectOption<StatConstraintMode>[] = [
-  { value: 'any', label: '不限（可后补点）' },
-  { value: 'fit_current', label: '仅当前加点达标' },
-];
-
 const SAMURAI_WEAPONS = ['刀', '双刀', '枪', '斧', '大太刀', '薙刀镰', '手甲', '盾矛（武士）'];
 const NINJA_WEAPONS = ['刀', '双刀', '锁镰', '旋棍', '手甲', '机关棍', '盾矛（忍者）'];
 const NINJA_LABELS: Record<string, string> = { 刀: '忍刀', 双刀: '忍双刀', 手甲: '手甲钩' };
@@ -84,12 +78,9 @@ const NINJA_LABELS: Record<string, string> = { 刀: '忍刀', 双刀: '忍双刀
 const MAX_MULTI_TARGETS = 3;
 const STAT_CAP_TEMPLATES_KEY = 'nioh3_stat_cap_templates_v1';
 
-interface SelectedTargetChip {
-  name: string;
-  thresholdInput: string;
-}
-
 interface StatCapTemplateConfig {
+  powerSkill?: boolean;
+  clanToughness?: number;
   targets: SelectedTargetChip[];
   agility: AgilityTarget;
   toughness: ToughnessTarget;
@@ -111,7 +102,7 @@ interface StatCapTemplate {
 }
 
 const DEFAULT_STAT_CAP_CONFIG: StatCapTemplateConfig = {
-  targets: [{ name: '武技精力消耗降低', thresholdInput: '' }],
+  targets: [],
   agility: 'any',
   toughness: 'any',
   allowToughnessTemper: true,
@@ -167,18 +158,19 @@ function loadCustomStatCapTemplates(): StatCapTemplate[] {
   }
 }
 
-function saveCustomStatCapTemplates(list: StatCapTemplate[]): void {
+function saveCustomStatCapTemplates(list: StatCapTemplate[]): boolean {
   try {
     localStorage.setItem(STAT_CAP_TEMPLATES_KEY, JSON.stringify(list));
+    return true;
   } catch {
-    /* ignore storage quota failure */
+    return false;
   }
 }
 
 function describeStatCapConfig(cfg: StatCapTemplateConfig): string {
   const parts = [
     cfg.targets
-      .map((t) => (t.thresholdInput.trim() ? `${t.name}≥${t.thresholdInput.trim()}` : t.name))
+      .map((t) => (cfg.targets.length > 1 && t.thresholdInput.trim() ? `${t.name}≥${t.thresholdInput.trim()}` : t.name))
       .join(' + '),
   ];
   if (cfg.agility !== 'any') parts.push(`${cfg.agility} 敏`);
@@ -186,12 +178,18 @@ function describeStatCapConfig(cfg: StatCapTemplateConfig): string {
   if (cfg.minRarity === 5) parts.push('仅神宝');
   else if (cfg.minRarity === 4) parts.push('神器+');
   if (cfg.mainWeaponCategory !== 'all') parts.push(cfg.mainWeaponCategory);
+  if (cfg.statMode === 'fit_current') parts.push('仅选当前加点达标的装备');
   return parts.filter(Boolean).join(' · ');
 }
 
 type ViewTab = 'potential' | 'theoretical' | 'as_is';
 
 interface StatCapPanelProps {
+  onArtNotice: (message: string) => void;
+  onPrimaryStat: (name:string)=>void;
+  powerSkill: boolean;
+  clanToughness: number;
+  onExtras: (value: {powerSkill?:boolean;clanToughness?:number})=>void;
   style: SolverStyle;
   onStyleChange: (style: SolverStyle) => void;
   items: InventoryItem[];
@@ -213,17 +211,14 @@ function isPercentFormat(fmt: string): boolean {
 }
 
 function formatTotalGap(fmt: string, diffRaw: number): string {
-  const abs = Math.abs(diffRaw);
-  if (fmt === 'percent_neg' || (fmt.startsWith('-') && fmt.includes('%'))) {
-    return `-${(abs / 10).toFixed(1)}%`;
-  }
-  if (fmt === 'percent_pos' || fmt.includes('%')) {
-    return `+${(abs / 10).toFixed(1)}%`;
-  }
-  return `+${abs}`;
+  const scale = statUnitScale(fmt);
+  const amount = (Math.abs(diffRaw) / scale).toFixed(scale === 10 ? 1 : 0);
+  const sign = fmt === 'percent_neg' || fmt.startsWith('-') ? '-' : '+';
+  return sign + amount + (isPercentFormat(fmt) ? '%' : '');
 }
 
 export function StatCapPanel({
+  onArtNotice,
   style,
   onStyleChange,
   items,
@@ -232,13 +227,12 @@ export function StatCapPanel({
   canPlanEquipment,
   canPlanSoulCore,
   canPlanScroll,
-  onActiveBuildChange,
+  onActiveBuildChange, onPrimaryStat, powerSkill, clanToughness, onExtras,
 }: StatCapPanelProps) {
   const [targets, setTargets] = useState<StatCapTargetOption[]>([]);
   const [targetsLoaded, setTargetsLoaded] = useState(false);
-  const [selectedTargets, setSelectedTargets] = useState<SelectedTargetChip[]>([
-    { name: '武技精力消耗降低', thresholdInput: '' },
-  ]);
+  const [dictionaryError, setDictionaryError] = useState('');
+  const [selectedTargets, setSelectedTargets] = useState<SelectedTargetChip[]>(DEFAULT_STAT_CAP_CONFIG.targets);
   const [agility, setAgility] = useState<AgilityTarget>('any');
   const [toughness, setToughness] = useState<ToughnessTarget>('any');
   const [allowToughnessTemper, setAllowToughnessTemper] = useState<boolean>(true);
@@ -247,7 +241,6 @@ export function StatCapPanel({
   const [lockedOnly, setLockedOnly] = useState(false);
   const [statMode, setStatMode] = useState<StatConstraintMode>('any');
   const [mainWeaponCategory, setMainWeaponCategory] = useState<string>('all');
-  const [mainWeaponEnhancedArtMode, setMainWeaponEnhancedArtMode] = useState<EnhancedArtMode>('any');
   const [mainWeaponEnhancedArts, setMainWeaponEnhancedArts] = useState<string[]>([]);
   const [pinnedSlots, setPinnedSlots] = useState<Record<string, number>>({});
   const [pinnedScrollKey, setPinnedScrollKey] = useState<string | null>(null);
@@ -255,16 +248,22 @@ export function StatCapPanel({
   // Templates (built-in presets + user custom templates)
   const [customTemplates, setCustomTemplates] = useState<StatCapTemplate[]>(loadCustomStatCapTemplates);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
+  const [templateError, setTemplateError] = useState('');
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
   const [saveTargetId, setSaveTargetId] = useState('');
   const [saveTplName, setSaveTplName] = useState('');
   const templateDetailsRef = useRef<HTMLDetailsElement>(null);
+  const closeSaveTemplate = () => {
+    setTemplateError('');
+    setShowSaveTemplate(false);
+  };
 
   // Phase 3 Combat Buff toggles (IDs of enabled buffs; strictly separate from permanent totals)
   const [enabledBuffIds, setEnabledBuffIds] = useState<string[]>([]);
 
-  const [viewTab, setViewTab] = useState<ViewTab>('potential');
+  const [preferredView, setViewTab] = useState<ViewTab>('potential');
   const [expandedSlot, setExpandedSlot] = useState<string | null>(null);
+  const [extendedSearch, setExtendedSearch] = useState<{ request: StatCapRequest; budget: number }>();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [response, setResponse] = useState<StatCapResponse | null>(null);
@@ -273,6 +272,9 @@ export function StatCapPanel({
     kind: 'equipment' | 'soul_core' | 'scroll';
     item: InventoryItem;
     targetGrace?: string;
+    scrollTargets?: { prefixes: number[]; value: number }[];
+    protectedPrefixes?: number[];
+    allowReplaceToughness?: boolean;
   } | null>(null);
 
   const { allItemsByUid, allScrollsByKey } = useMemo(() => {
@@ -293,28 +295,24 @@ export function StatCapPanel({
   const reqSeq = useRef(0);
 
   useEffect(() => {
+    if (targetsLoaded) return;
     let alive = true;
     listStatCapTargets()
       .then((list) => {
         if (!alive) return;
         setTargets(list);
         setTargetsLoaded(true);
-        if (list.length > 0) {
-          setSelectedTargets((prev) => {
-            const valid = prev.filter((p) => list.some((t) => t.name === p.name));
-            return valid.length > 0 ? valid : [{ name: list[0].name, thresholdInput: '' }];
-          });
-        }
+        if (!list.length) setDictionaryError('当前版本未提供可求解的属性。');
       })
       .catch((e) => {
         if (!alive) return;
-        setError(typeof e === 'string' ? e : e instanceof Error ? e.message : '加载属性词典失败');
+        setDictionaryError(typeof e === 'string' ? e : e instanceof Error ? e.message : '加载属性词典失败');
         setTargetsLoaded(true);
       });
     return () => {
       alive = false;
     };
-  }, []);
+  }, [targetsLoaded]);
 
   const attributesArray = useMemo<[number, number, number, number, number, number, number]>(
     () => [
@@ -329,85 +327,43 @@ export function StatCapPanel({
     [activeDraft.attributes],
   );
 
-  const requestTargets = useMemo<StatCapTargetSpec[]>(() => {
-    return selectedTargets.slice(0, MAX_MULTI_TARGETS).map((chip) => {
-      const meta = targetMetaByName.get(chip.name);
-      const isPct = meta ? isPercentFormat(meta.fmt) : true;
-      const trimmed = chip.thresholdInput.trim();
-      let min_threshold_raw: number | null = null;
-      if (selectedTargets.length >= 2 && trimmed) {
-        const n = Number.parseFloat(trimmed);
-        if (Number.isFinite(n) && n > 0) {
-          min_threshold_raw = isPct ? Math.round(n * 10) : Math.round(n);
-        }
-      }
-      return {
-        effect_name: chip.name,
-        min_threshold_raw,
-      };
-    });
-  }, [selectedTargets, targetMetaByName]);
-
-  const targetsKey = useMemo(
-    () => selectedTargets.map((t) => t.name).join('|'),
-    [selectedTargets],
+  const { targets: requestTargets, error: inputError } = useMemo(
+    () => buildStatTargets(selectedTargets, targetMetaByName),
+    [selectedTargets, targetMetaByName],
   );
+  const validationError = dictionaryError || (targetsLoaded ? inputError : '');
 
-  // Reset buff toggles whenever target stats or style change
-  useEffect(() => {
-    setEnabledBuffIds([]);
-  }, [targetsKey, style]);
+  // 切回本页会重新挂载副作用，仅在风格或目标确实变化时重置实战加成。
+  const buffScope = [style, ...selectedTargets.map(t => t.name)].join('|');
+  const previousBuffScope = useRef(buffScope);
+  useLayoutEffect(() => {
+    if (previousBuffScope.current !== buffScope) setEnabledBuffIds([]);
+    previousBuffScope.current = buffScope;
+  }, [buffScope]);
 
-  useEffect(() => {
-    if (requestTargets.length === 0) {
-      setResponse(null);
-      setLoading(false);
-      setError(null);
-      return;
-    }
-    const seq = ++reqSeq.current;
-    setLoading(true);
-    setError(null);
-    const timer = window.setTimeout(() => {
-      solveStatCapBuild({
-        effect_name: requestTargets[0].effect_name,
-        targets: requestTargets,
-        style,
-        agility,
-        toughness,
-        allow_toughness_temper: allowToughnessTemper,
-        min_rarity: minRarity,
-        location,
-        locked_only: lockedOnly,
-        stat_mode: statMode,
-        main_weapon_category: mainWeaponCategory === 'all' ? null : mainWeaponCategory,
-        main_weapon_enhanced_art_mode: mainWeaponEnhancedArtMode,
-        main_weapon_enhanced_arts: mainWeaponEnhancedArtMode === 'none' ? [] : mainWeaponEnhancedArts,
-        allow_temper: true,
-        allow_grace_temper: true,
-        attributes: attributesArray,
-        pinned_slots: pinnedSlots,
-        pinned_scroll_key: pinnedScrollKey,
-      })
-        .then((res) => {
-          if (seq !== reqSeq.current) return;
-          setResponse(res);
-          setLoading(false);
-          if (!res.inventory_potential && viewTab !== 'theoretical') {
-            setViewTab('theoretical');
-          }
-        })
-        .catch((e) => {
-          if (seq !== reqSeq.current) return;
-          setError(typeof e === 'string' ? e : e instanceof Error ? e.message : '计算失败');
-          setLoading(false);
-        });
-    }, 120);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [
-    requestTargets,
+  const request = useMemo<StatCapRequest | null>(() => requestTargets.length ? ({
+    effect_name: requestTargets[0].effect_name,
+    targets: requestTargets,
+    power_skill: powerSkill, clan_toughness: clanToughness,
+    style,
+    agility,
+    toughness,
+    allow_toughness_temper: allowToughnessTemper,
+    min_rarity: minRarity,
+    location,
+    locked_only: lockedOnly,
+    stat_mode: statMode,
+    main_weapon_category: mainWeaponCategory === 'all' ? null : mainWeaponCategory,
+    main_weapon_enhanced_art_mode: 'any',
+    main_weapon_enhanced_arts: mainWeaponEnhancedArts,
+    allow_temper: true,
+    allow_grace_temper: true,
+    attributes: attributesArray,
+    current_yang: toughness === 'any' ? undefined : [activeDraft.soulCores.yang_1 ?? null, activeDraft.soulCores.yang_2 ?? null],
+    pinned_slots: pinnedSlots,
+    pinned_scroll_key: pinnedScrollKey,
+  }) : null, [
+    requestTargets, items, powerSkill, clanToughness,
     style,
     agility,
     toughness,
@@ -417,19 +373,50 @@ export function StatCapPanel({
     lockedOnly,
     statMode,
     mainWeaponCategory,
-    mainWeaponEnhancedArtMode,
     mainWeaponEnhancedArts,
     attributesArray,
+    activeDraft.soulCores.yang_1,
+    activeDraft.soulCores.yang_2,
     pinnedSlots,
     pinnedScrollKey,
   ]);
 
-  const activeBuild: StatCapBuildResult | null = useMemo(() => {
-    if (!response) return null;
-    if (viewTab === 'theoretical') return response.theoretical;
-    if (viewTab === 'as_is') return response.inventory_as_is ?? response.theoretical;
-    return response.inventory_potential ?? response.theoretical;
-  }, [response, viewTab]);
+  const searchBudget = extendedSearch?.request === request ? extendedSearch.budget : 120000;
+
+  useLayoutEffect(() => {
+    const seq = ++reqSeq.current;
+    setResponse(null);
+    setExpandedSlot(null);
+    if (!request) {
+      setLoading(false);
+      setError(null);
+      return;
+    }
+    setLoading(true);
+    setError(null);
+    const timer = window.setTimeout(() => {
+      solveStatCapBuild({ ...request, search_budget: searchBudget })
+        .then((res) => {
+          if (seq !== reqSeq.current) return;
+          setResponse(res);
+          setLoading(false);
+        })
+        .catch((e) => {
+          if (seq !== reqSeq.current) return;
+          setError(typeof e === 'string' ? e : e instanceof Error ? e.message : '计算失败');
+          setLoading(false);
+        });
+    }, 120);
+    return () => {
+      ++reqSeq.current;
+      window.clearTimeout(timer);
+    };
+  }, [request, searchBudget]);
+
+  const inventoryBuild = preferredView === 'potential' ? response?.inventory_potential
+    : preferredView === 'as_is' ? response?.inventory_as_is : null;
+  const viewTab = inventoryBuild ? preferredView : 'theoretical';
+  const activeBuild = inventoryBuild ?? response?.theoretical ?? null;
 
   const isMultiMode = (response?.targets?.length ?? selectedTargets.length) >= 2;
 
@@ -438,16 +425,49 @@ export function StatCapPanel({
     return gs?.guardian_spirit_save_id ?? null;
   }, [response]);
 
-  useEffect(() => {
-    if (loading || !response || viewTab === 'theoretical') {
-      onActiveBuildChange(null, style, '', null);
-      return;
-    }
-    const build = viewTab === 'as_is' ? response.inventory_as_is : response.inventory_potential;
-    const label = viewTab === 'as_is' ? '即穿方案' : '加工潜力方案';
-    onActiveBuildChange(build, style, label, recommendedGuardianSpiritId);
-  }, [loading, response, viewTab, style, recommendedGuardianSpiritId, onActiveBuildChange]);
+  const needsPoints = (build: StatCapBuildResult) => build.slots.some(slot => {
+    const item = slot.slot_key === 'scroll' ? allScrollsByKey.get(slot.scroll_stable_key ?? '')
+      : allItemsByUid.get(slot.item_uid ?? -1);
+    return item && getUnmetStatReqs(item, activeDraft.attributes).length > 0;
+  });
+  const selectionLabel = viewTab === 'as_is'
+    ? (inventoryBuild && needsPoints(inventoryBuild) ? '零加工方案（需补点）' : '即穿方案')
+    : '加工潜力方案';
 
+  const blocked = (() => {
+    if (viewTab === 'theoretical' || !activeBuild || !response) return '';
+    const unmet = activeBuild.target_totals?.filter(t => !meetsStatThreshold(t));
+    if (unmet?.length) return unmet.map(t => t.effect_name).join('、') + '未达到保底';
+    if (activeBuild.toughness_met === false) return '未达到坚忍度或缺少 AA 前置';
+    if (agility !== 'any' && (!activeBuild.agility || ['AA','A','B','C','D'].indexOf(activeBuild.agility) > ['AA','A','B'].indexOf(agility))) return '未达到敏捷档位';
+    const slots = activeBuild.slots;
+    if (slots.some(s => s.item_id != null && (s.slot_key === 'scroll'
+      ? allScrollsByKey.get(s.scroll_stable_key ?? '') : allItemsByUid.get(s.item_uid ?? -1))?.item_id !== s.item_id))
+      return '库存身份发生变化，请重新计算';
+    if (!slots.some(s=>s.item_uid != null && s.slot_key !== 'scroll')) return '未找到可用装备';
+    if (Object.entries(pinnedSlots).some(([k,uid])=>!slots.some(s=>s.slot_key===k && s.item_uid===uid)) ||
+        (pinnedScrollKey && !slots.some(s=>s.scroll_stable_key===pinnedScrollKey))) return '必带物品与筛选冲突，请取消固定或调整筛选';
+    if ((mainWeaponCategory !== 'all' || mainWeaponEnhancedArts.length) &&
+        !slots.some(s=>s.slot_key==='main_weapon' && s.item_uid != null)) return '缺少符合要求的主武器';
+    return '';
+  })();
+  useLayoutEffect(() => {
+    const build = loading || error || blocked || !requestTargets.length || viewTab === 'theoretical' ? null : activeBuild;
+    onPrimaryStat(response?.effect_name ?? '');
+    onActiveBuildChange(build, style, selectionLabel, recommendedGuardianSpiritId);
+  }, [loading, error, blocked, requestTargets, activeBuild, onPrimaryStat, response, viewTab, selectionLabel, style, recommendedGuardianSpiritId, onActiveBuildChange]);
+
+  const changes = (() => {
+    if (viewTab === 'theoretical' || !activeBuild || blocked) return [];
+    const slots = activeBuild.slots;
+    const empty = slots.filter(s=>s.item_id == null).map(s=>s.slot_label);
+    const core = (key:string) => slots.find(s=>s.slot_key===key)?.item_uid ?? undefined;
+    const draft = applyYangCores(activeDraft, {yang_1:core('yang_1'),yang_2:core('yang_2')},allItemsByUid);
+    const removed = activeDraft.shortcuts.flatMap((p,i)=>p.filter((n,j)=>n && !draft.shortcuts[i][j]));
+    const moved = Object.keys(activeDraft.soulCores).filter(k=>k.startsWith('yin_') && !(k in draft.soulCores));
+    return [needsPoints(activeBuild) && '部分装备需手动补点，应用时保留当前加点', empty.length && '空槽 ' + empty.join('、'), moved.length && '从阴之座移出 ' + moved.length + ' 枚',
+      removed.length && '移除快捷键 ' + removed.join('、')].filter(Boolean);
+  })();
   const toggleCombatBuff = (buff: StatCapCombatBuff) => {
     setEnabledBuffIds((prev) => {
       if (prev.includes(buff.id)) {
@@ -524,7 +544,7 @@ export function StatCapPanel({
       const prevMap = new Map(prev.map((p) => [p.name, p.thresholdInput]));
       return clamped.map((name) => ({
         name,
-        thresholdInput: prevMap.get(name) ?? '',
+        thresholdInput: clamped.length > 1 ? prevMap.get(name) ?? '' : '',
       }));
     });
   };
@@ -547,7 +567,7 @@ export function StatCapPanel({
       lockedOnly,
       statMode,
       mainWeaponCategory,
-      mainWeaponEnhancedArtMode,
+      mainWeaponEnhancedArtMode: 'any',
       mainWeaponEnhancedArts,
     }),
     [
@@ -560,7 +580,6 @@ export function StatCapPanel({
       lockedOnly,
       statMode,
       mainWeaponCategory,
-      mainWeaponEnhancedArtMode,
       mainWeaponEnhancedArts,
     ],
   );
@@ -570,8 +589,8 @@ export function StatCapPanel({
     [customTemplates],
   );
 
-  const applyTemplateConfig = (cfg: StatCapTemplateConfig) => {
-    setSelectedTargets(cfg.targets.map((t) => ({ ...t })));
+  const applyTemplateConfig = (cfg: StatCapTemplateConfig, notice = '') => {
+    setSelectedTargets(cfg.targets.map(t => ({ ...t, thresholdInput: cfg.targets.length > 1 ? t.thresholdInput : '' })));
     setAgility(cfg.agility);
     setToughness(cfg.toughness ?? 'any');
     setAllowToughnessTemper(cfg.allowToughnessTemper ?? true);
@@ -580,20 +599,37 @@ export function StatCapPanel({
     setLockedOnly(cfg.lockedOnly);
     setStatMode(cfg.statMode);
     setMainWeaponCategory(cfg.mainWeaponCategory);
-    setMainWeaponEnhancedArtMode(cfg.mainWeaponEnhancedArtMode);
-    setMainWeaponEnhancedArts([...cfg.mainWeaponEnhancedArts]);
+    onArtNotice(notice);
+    setMainWeaponEnhancedArts(readSolverArts(cfg));
   };
 
   const handleSelectTemplate = (tpl: StatCapTemplate) => {
+    closeSaveTemplate();
     if (selectedTemplateId === tpl.id) {
       setSelectedTemplateId(null);
+      applyTemplateConfig(DEFAULT_STAT_CAP_CONFIG);
       return;
     }
+    const { mainWeaponCategory: weapon } = tpl.config;
+    const arts = readSolverArts(tpl.config);
+    const styleName = style === 'ninja' ? '忍者' : '武士';
+    if (!weaponOptions.some(o => o.value === weapon)) {
+      setTemplateError(`「${weapon}」不适用于${styleName}，已保留原条件。请切换风格后再套用。`);
+      return;
+    }
+    if (arts.length && codex?.enhanced_martial_arts?.length) {
+      const options = buildEnhancedArtOptions(items, codex.enhanced_martial_arts, { style, weaponCategory: weapon });
+      if (pruneEnhancedArts(arts, options).length !== arts.length) {
+        setTemplateError(`模板中的强化武技与当前风格或武器不匹配，已保留原条件。`);
+        return;
+      }
+    }
     setSelectedTemplateId(tpl.id);
-    applyTemplateConfig(tpl.config);
+    applyTemplateConfig(tpl.config, solverArtNotice('stat_cap', tpl));
   };
 
   const openSaveTemplate = () => {
+    setTemplateError('');
     const activeCustom = customTemplates.find((t) => t.id === selectedTemplateId);
     setSaveTargetId(activeCustom?.id ?? '');
     setSaveTplName(activeCustom?.name ?? selectedTargets.map((t) => t.name).join(' + '));
@@ -602,7 +638,7 @@ export function StatCapPanel({
 
   const handleSaveTemplate = () => {
     const clean = saveTplName.trim();
-    if (!clean || selectedTargets.length === 0) return;
+    if (!clean || !request) return;
     const saved: StatCapTemplate = {
       id: saveTargetId || `sc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       name: clean,
@@ -615,25 +651,34 @@ export function StatCapPanel({
     const next = saveTargetId
       ? customTemplates.map((t) => (t.id === saveTargetId ? saved : t))
       : [saved, ...customTemplates];
+    if (!saveCustomStatCapTemplates(next)) {
+      setTemplateError('模板保存失败，请检查本地存储空间后重试。');
+      return;
+    }
     setCustomTemplates(next);
-    saveCustomStatCapTemplates(next);
     setSelectedTemplateId(saved.id);
-    setShowSaveTemplate(false);
+    closeSaveTemplate();
     if (templateDetailsRef.current) templateDetailsRef.current.open = true;
   };
 
   const handleDeleteTemplate = (id: string) => {
     const next = customTemplates.filter((t) => t.id !== id);
+    if (!saveCustomStatCapTemplates(next)) {
+      setTemplateError('模板删除失败，请检查本地存储空间后重试。');
+      return;
+    }
     setCustomTemplates(next);
-    saveCustomStatCapTemplates(next);
+    setTemplateError('');
     if (selectedTemplateId === id) setSelectedTemplateId(null);
     if (saveTargetId === id) setSaveTargetId('');
   };
 
   const resetAll = () => {
     setSelectedTemplateId(null);
-    setShowSaveTemplate(false);
+    closeSaveTemplate();
     applyTemplateConfig(DEFAULT_STAT_CAP_CONFIG);
+    setViewTab('potential');
+    setEnabledBuffIds([]);
     setPinnedSlots({});
     setPinnedScrollKey(null);
   };
@@ -677,11 +722,11 @@ export function StatCapPanel({
     const out: { slotKey: string; slotLabel: string; name: string }[] = [];
     for (const [k, uid] of Object.entries(pinnedSlots)) {
       const it = allItemsByUid.get(uid);
-      if (it) out.push({ slotKey: k, slotLabel: SLOT_NAMES[k] ?? k, name: it.name });
+      out.push({ slotKey: k, slotLabel: SLOT_NAMES[k] ?? k, name: it?.name ?? '物品已失联' });
     }
     if (pinnedScrollKey) {
       const sc = allScrollsByKey.get(pinnedScrollKey);
-      if (sc) out.push({ slotKey: 'scroll', slotLabel: '绘卷', name: sc.name });
+      out.push({ slotKey: 'scroll', slotLabel: '绘卷', name: sc?.name ?? '绘卷已失联' });
     }
     return out;
   }, [pinnedSlots, pinnedScrollKey, allItemsByUid, allScrollsByKey]);
@@ -707,27 +752,28 @@ export function StatCapPanel({
     [items, codex?.enhanced_martial_arts, style, mainWeaponCategory],
   );
 
-  const handleStyleSwitch = (nextStyle: SolverStyle) => {
-    onStyleChange(nextStyle);
+  // 风格也可以从按套装页或工坊切换。保留属性目标，清除仅适用于原风格的条件。
+  const previousStyle = useRef(style);
+  useLayoutEffect(() => {
+    if (previousStyle.current === style) return;
+    previousStyle.current = style;
+    setSelectedTemplateId(null);
+    closeSaveTemplate();
     setMainWeaponCategory('all');
-    const nextOpts = buildEnhancedArtOptions(
-      items.filter((it) => it.kind === 'melee_weapon'),
-      codex?.enhanced_martial_arts,
-      { style: nextStyle, weaponCategory: 'all' },
-    );
-    setMainWeaponEnhancedArts((prev) => pruneEnhancedArts(prev, nextOpts));
+    setMainWeaponEnhancedArts([]);
     setPinnedSlots({});
     setPinnedScrollKey(null);
-  };
+  }, [style]);
 
   const handleWeaponCategoryChange = (nextWeapon: string) => {
+    setSelectedTemplateId(null);
     setMainWeaponCategory(nextWeapon);
     const nextOpts = buildEnhancedArtOptions(
       items.filter((it) => it.kind === 'melee_weapon'),
       codex?.enhanced_martial_arts,
       { style, weaponCategory: nextWeapon },
     );
-    setMainWeaponEnhancedArts((prev) => pruneEnhancedArts(prev, nextOpts));
+    setMainWeaponEnhancedArts(pruneEnhancedArts(mainWeaponEnhancedArts, nextOpts));
   };
 
   const resolveSlotItem = (slot: StatCapSlotContribution): InventoryItem | undefined => {
@@ -745,6 +791,20 @@ export function StatCapPanel({
     if (!slot.can_open_planner) return;
     const item = resolveSlotItem(slot);
     if (!item) return;
+    if (slot.can_open_planner === 'scroll') {
+      const scrollTargets: { prefixes: number[]; value: number }[] = [];
+      const protectedPrefixes: number[] = [];
+      for (const stat of slot.target_contributions ?? []) {
+        const prefixes = response?.targets?.find(t => t.effect_name === stat.effect_name)?.target_prefixes ?? [];
+        if (stat.final_raw > stat.current_raw) scrollTargets.push({ prefixes, value: stat.final_raw });
+        else if (stat.current_raw > 0) protectedPrefixes.push(...prefixes);
+      }
+      if (activeBuild?.scroll_toughness_target) {
+        scrollTargets.push({ prefixes: [60609], value: activeBuild.scroll_toughness_target });
+      }
+      setPlannerTarget({ kind: 'scroll', item, scrollTargets, protectedPrefixes, allowReplaceToughness: activeBuild?.replaces_scroll_toughness });
+      return;
+    }
     setPlannerTarget({
       kind: slot.can_open_planner,
       item,
@@ -771,11 +831,11 @@ export function StatCapPanel({
     if (build.toughness == null || !build.toughness_grade) return null;
     if (
       showPotential &&
-      allowToughnessTemper &&
       build.toughness_potential != null &&
-      build.toughness_potential > build.toughness
+      (build.toughness_planned != null || build.toughness_potential > build.toughness)
     ) {
-      return `坚忍 ${build.toughness}→${build.toughness_potential} (${build.toughness_potential_grade ?? build.toughness_grade})`;
+      const planned = build.toughness_planned != null ? ' → 加工后 ' + build.toughness_planned : '';
+      return '坚忍 ' + build.toughness + planned + ' · 上限 ' + build.toughness_potential;
     }
     return `坚忍 ${build.toughness} (${build.toughness_grade})`;
   };
@@ -796,11 +856,11 @@ export function StatCapPanel({
                 <span className="sc-hero-multi-right">
                   <strong className="sc-hero-multi-val">{tt.effective_total_formatted}</strong>
                   {tt.threshold_met != null && (
-                    <span className={tt.threshold_met ? 'sc-threshold-pill met' : 'sc-threshold-pill unmet'}>
-                      {tt.threshold_met ? '✓达标' : '未达标'}
-                    </span>
+                    <Badge tone={meetsStatThreshold(tt) ? 'success' : 'warning'}>
+                      {meetsStatThreshold(tt) ? '✓达标' : '未达标'}
+                    </Badge>
                   )}
-                  {tt.overflow_raw > 0 && <span className="sc-cap-hit-pill">上限</span>}
+                  {tt.overflow_raw > 0 && <Badge tone="warning">上限</Badge>}
                 </span>
               </div>
             ))}
@@ -820,11 +880,11 @@ export function StatCapPanel({
         <div className="sc-hero-val-row">
           <strong className="sc-hero-val">{build.effective_total_formatted}</strong>
           {build.threshold_met != null && (
-            <span className={build.threshold_met ? 'sc-threshold-pill met' : 'sc-threshold-pill unmet'}>
+            <Badge tone={build.threshold_met ? 'success' : 'warning'}>
               {build.threshold_met ? '✓ 已达保底' : '未达保底'}
-            </span>
+            </Badge>
           )}
-          {build.overflow_raw > 0 && <span className="sc-cap-hit-pill">已达硬上限</span>}
+          {build.overflow_raw > 0 && <Badge tone="warning">已达硬上限</Badge>}
         </div>
         <small>
           {build.overflow_formatted
@@ -840,6 +900,27 @@ export function StatCapPanel({
     );
   };
 
+  const bonusesSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (powerSkill) parts.push('刚力之法');
+    if (clanToughness > 0) parts.push(`武家+${clanToughness}`);
+    return parts.length > 0 ? parts.join(' · ') : '默认';
+  }, [powerSkill, clanToughness]);
+
+  const advancedSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (mainWeaponEnhancedArts.length) parts.push(`强化武技 · ${mainWeaponEnhancedArts.join('、')}`);
+    if (location === 'backpack') parts.push('仅背包');
+    if (statMode === 'fit_current') parts.push('当前加点达标');
+    if (lockedOnly) parts.push('仅已锁定');
+    return parts.length > 0 ? parts.join(' · ') : '强化武技、物品范围等';
+  }, [
+    mainWeaponEnhancedArts,
+    location,
+    statMode,
+    lockedOnly,
+  ]);
+
   const loadingHeading = selectedTargets.map((t) => t.name).join(' + ');
 
   return (
@@ -849,35 +930,28 @@ export function StatCapPanel({
         <div className="bs-config">
           <div className="bs-section">
             <div className="bs-section-head">
-              <div className="segmented" role="group" aria-label="配装风格">
-                <button
-                  type="button"
-                  aria-pressed={style === 'samurai'}
-                  onClick={() => handleStyleSwitch('samurai')}
-                >
-                  武士
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={style === 'ninja'}
-                  onClick={() => handleStyleSwitch('ninja')}
-                >
-                  忍者
-                </button>
-              </div>
+              <SegmentedControl
+                size="sm"
+                ariaLabel="配装风格"
+                value={style}
+                onChange={onStyleChange}
+                options={[
+                  { value: 'samurai', label: '武士' },
+                  { value: 'ninja', label: '忍者' },
+                ]}
+              />
               <div className="bs-inline-actions">
-                <button
-                  type="button"
-                  className="sm"
-                  disabled={selectedTargets.length === 0}
+                <Button
+                  size="sm"
+                  disabled={!request}
                   title="将当前目标极限属性与筛选约束存为跨存档复用模板"
                   onClick={openSaveTemplate}
                 >
                   存为模板
-                </button>
-                <button type="button" className="quiet sm" title="恢复默认条件" onClick={resetAll}>
+                </Button>
+                <Button size="sm" variant="ghost" title="恢复默认条件" onClick={resetAll}>
                   <RotateCcw size={12} />
-                </button>
+                </Button>
               </div>
             </div>
           </div>
@@ -900,36 +974,39 @@ export function StatCapPanel({
                   }}
                 />
               )}
-              <label className="field">
-                <span>模板名称</span>
-                <input
+              <label className="air-field">
+                <span className="air-field__label">模板名称</span>
+                <Input
+                  size="sm"
                   type="text"
                   autoFocus
                   placeholder="如：刷装 · 幸运+掉落"
                   value={saveTplName}
-                  onChange={(e) => setSaveTplName(e.target.value)}
-                  onKeyDown={(e) => {
+                  onChange={e => setSaveTplName(e.target.value)}
+                  onKeyDown={e => {
                     if (e.key === 'Enter') handleSaveTemplate();
-                    if (e.key === 'Escape') setShowSaveTemplate(false);
+                    if (e.key === 'Escape') closeSaveTemplate();
                   }}
                 />
               </label>
-              <small>{describeStatCapConfig(currentConfig)}</small>
+              <small>{describeStatCapConfig(currentConfig)}（角色加成随存档保留）</small>
               <div className="bs-save-tpl-actions">
-                <button type="button" className="sm quiet" onClick={() => setShowSaveTemplate(false)}>
+                <Button size="sm" variant="ghost" onClick={closeSaveTemplate}>
                   取消
-                </button>
-                <button
-                  type="button"
-                  className="sm primary"
-                  disabled={!saveTplName.trim()}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={!saveTplName.trim() || !request}
                   onClick={handleSaveTemplate}
                 >
                   {saveTargetId ? '确认覆盖' : '保存模板'}
-                </button>
+                </Button>
               </div>
             </div>
           )}
+
+          {templateError && <small className="danger-box" role="alert">{templateError}</small>}
 
           {/* Collapsible Templates List (Custom + Built-in Presets) */}
           <details ref={templateDetailsRef} className="quiet-details bs-template-list">
@@ -946,27 +1023,26 @@ export function StatCapPanel({
                   data-selected={checked || undefined}
                   title={describeStatCapConfig(tpl.config)}
                 >
-                  <label className="template-option">
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => handleSelectTemplate(tpl)}
-                    />
-                    <span>{tpl.name}</span>
-                  </label>
+                  <Checkbox
+                    size="sm"
+                    checked={checked}
+                    onChange={() => handleSelectTemplate(tpl)}
+                    label={tpl.name}
+                  />
                   {tpl.builtin ? (
-                    <span className="tag" data-tone="muted" style={{ fontSize: '0.66rem', flexShrink: 0 }}>
+                    <Badge tone="neutral" style={{ flexShrink: 0 }}>
                       内置
-                    </span>
+                    </Badge>
                   ) : (
-                    <button
-                      type="button"
-                      className="quiet danger-quiet sm"
+                    <Button
+                      iconOnly
+                      size="xs"
+                      variant="danger-ghost"
                       onClick={() => handleDeleteTemplate(tpl.id)}
                       aria-label={`删除配装模板 ${tpl.name}`}
                     >
                       <Trash2 size={13} />
-                    </button>
+                    </Button>
                   )}
                 </div>
               );
@@ -980,7 +1056,8 @@ export function StatCapPanel({
               logicHint="可多选 · 最多 3 项"
               options={allTargetOptions}
               selected={selectedNames}
-              placeholder="搜索并勾选 1～3 项极限属性（如 幸运、装备品掉落率…）"
+              max={MAX_MULTI_TARGETS}
+              placeholder="搜索极限属性…"
               emptyLabel="未找到匹配词条"
               maxVisible={120}
               onSelectedChange={handleSelectedNamesChange}
@@ -1019,15 +1096,16 @@ export function StatCapPanel({
                             {chip.name}
                           </span>
                           <span className="sc-threshold-input-wrap">
-                            <input
-                              className="sc-threshold-input"
+                            <Input
+                              size="sm"
+                              containerClassName="sc-threshold-input"
                               type="number"
                               min={0}
-                              step={isPct ? 5 : 10}
+                              step={meta && statUnitScale(meta.fmt) === 10 ? 0.1 : 1}
                               placeholder="不限"
                               aria-label={`${chip.name}保底门槛`}
                               value={chip.thresholdInput}
-                              onChange={(e) => updateTargetThreshold(chip.name, e.target.value)}
+                              onChange={e => updateTargetThreshold(chip.name, e.target.value)}
                             />
                             <span className="sc-threshold-unit">{isPct ? '%' : ''}</span>
                           </span>
@@ -1040,58 +1118,33 @@ export function StatCapPanel({
             })()}
           </div>
 
-          {/* Constraints */}
+          {/* Core Constraints: Agility, Toughness & Min Rarity */}
           <div className="bs-section">
-            <div className="bs-section-title">筛选与负重 / 坚忍约束</div>
+            <div className="bs-section-title">装备条件</div>
             <div className="bs-constraints-grid">
-              <Select label="敏捷要求" value={agility} options={AGILITY_OPTIONS} onChange={setAgility} />
-              <Select label="坚忍要求" value={toughness} options={TOUGHNESS_OPTIONS} onChange={setToughness} />
-              <Select label="最低品质" value={minRarity} options={RARITY_OPTIONS} onChange={setMinRarity} />
-              <Select label="库存范围" value={location} options={LOCATION_OPTIONS} onChange={setLocation} />
+              <Select label="敏捷档位" value={agility} options={AGILITY_OPTIONS} onChange={value => { setSelectedTemplateId(null); setAgility(value); }} />
+              <Select label="坚忍度" value={toughness} options={TOUGHNESS_OPTIONS} onChange={value => { setSelectedTemplateId(null); setToughness(value); }} />
+              <Select label="最低品质" value={minRarity} options={RARITY_OPTIONS} onChange={value => { setSelectedTemplateId(null); setMinRarity(value); }} />
               <Select
-                label="主武器类别"
+                label="主武器类型"
                 value={mainWeaponCategory}
                 options={weaponOptions}
                 onChange={handleWeaponCategoryChange}
               />
-              <Select label="属性要求" value={statMode} options={STAT_MODE_OPTIONS} onChange={setStatMode} />
             </div>
             {toughness !== 'any' && (
-              <label className="bs-check" title="开启后，求解器在计算加工潜力与理论方案时，会计入防具可加工出的坚忍度（头/胸/手/足 +8、腿甲 +11）">
-                <input
-                  type="checkbox"
+              <span title="同等目标收益下，优先加工防具，再换阳魂核，最后洗绘卷。洗卷保留刚之深奥，可替换其他深奥，按可用普通槽和实际可洗范围计算，零加工只计现有词条。">
+                <Checkbox
+                  size="sm"
                   checked={allowToughnessTemper}
-                  onChange={(e) => setAllowToughnessTemper(e.target.checked)}
+                  onChange={checked => {
+                    setSelectedTemplateId(null);
+                    setAllowToughnessTemper(checked);
+                  }}
+                  label="允许加工坚忍度（防具、绘卷）"
                 />
-                <span>计入防具洗坚忍度（头/胸/手/足 +8，腿甲 +11）</span>
-              </label>
+              </span>
             )}
-            <EnhancedArtSelect
-              label="主武器强化武技"
-              value={mainWeaponEnhancedArtMode}
-              onChange={(mode) => {
-                setMainWeaponEnhancedArtMode(mode);
-                if (mode === 'none') setMainWeaponEnhancedArts([]);
-              }}
-            />
-            {mainWeaponEnhancedArtMode !== 'none' && enhancedArtOptions.length > 0 && (
-              <MultiSelectCombobox
-                label="指定主武器强化武技"
-                options={enhancedArtOptions}
-                selected={mainWeaponEnhancedArts}
-                placeholder="搜索神宝强化武技（可多选）…"
-                emptyLabel="当前武器无匹配强化武技"
-                onSelectedChange={setMainWeaponEnhancedArts}
-              />
-            )}
-            <label className="bs-check">
-              <input
-                type="checkbox"
-                checked={lockedOnly}
-                onChange={(e) => setLockedOnly(e.target.checked)}
-              />
-              <span>仅使用已锁定装备与魂核</span>
-            </label>
           </div>
 
           {pinnedList.length > 0 && (
@@ -1101,16 +1154,16 @@ export function StatCapPanel({
                   <Pin size={12} style={{ verticalAlign: -2, marginRight: 4, color: 'var(--accent)' }} />
                   已固定槽位（{pinnedList.length}）
                 </span>
-                <button
-                  type="button"
-                  className="quiet sm"
+                <Button
+                  size="sm"
+                  variant="ghost"
                   onClick={() => {
                     setPinnedSlots({});
                     setPinnedScrollKey(null);
                   }}
                 >
                   清空
-                </button>
+                </Button>
               </div>
               <div className="bs-pin-list">
                 {pinnedList.map((p) => (
@@ -1119,15 +1172,16 @@ export function StatCapPanel({
                     <span className="bs-pin-row-name" title={p.name}>
                       {p.name}
                     </span>
-                    <button
-                      type="button"
-                      className="quiet sm"
+                    <Button
+                      size="xs"
+                      variant="danger-ghost"
+                      iconOnly
                       aria-label={`取消固定 ${p.slotLabel}`}
                       onClick={() => {
                         if (p.slotKey === 'scroll') {
                           setPinnedScrollKey(null);
                         } else {
-                          setPinnedSlots((prev) => {
+                          setPinnedSlots(prev => {
                             const next = { ...prev };
                             delete next[p.slotKey];
                             return next;
@@ -1136,21 +1190,93 @@ export function StatCapPanel({
                       }}
                     >
                       <X size={12} />
-                    </button>
+                    </Button>
                   </div>
                 ))}
               </div>
             </div>
           )}
+
+          {/* Collapsible 1: Character Bonuses */}
+          <details className="quiet-details bs-more-constraints">
+            <summary>
+              <span>角色加成</span>
+              <span className="bs-more-summary" title={bonusesSummary}>
+                {bonusesSummary}
+              </span>
+              <ChevronDown size={14} className="disclosure-chevron" aria-hidden="true" />
+            </summary>
+            <div className="bs-more-body">
+              <Checkbox
+                size="sm"
+                checked={powerSkill}
+                onChange={checked => onExtras({ powerSkill: checked })}
+                label="已装备刚力之法（负重上限 +10%）"
+              />
+              <label className="bs-inline-number">
+                <span>武家坚忍度（上杉）</span>
+                <Input
+                  size="sm"
+                  type="number"
+                  min="0"
+                  max="99"
+                  value={clanToughness || ''}
+                  placeholder="0"
+                  onChange={e => onExtras({ clanToughness: Math.min(99, Math.max(0, Math.floor(+e.target.value))) })}
+                />
+              </label>
+            </div>
+          </details>
+
+          {/* Collapsible 2: Advanced Filters */}
+          <details className="quiet-details bs-more-constraints">
+            <summary>
+              <span>进阶筛选</span>
+              <span className="bs-more-summary" title={advancedSummary}>
+                {advancedSummary}
+              </span>
+              <ChevronDown size={14} className="disclosure-chevron" aria-hidden="true" />
+            </summary>
+            <div className="bs-more-body">
+              <SolverArtSelect
+                selected={mainWeaponEnhancedArts}
+                options={enhancedArtOptions}
+                onChange={next => {
+                  setSelectedTemplateId(null);
+                  onArtNotice('');
+                  setMainWeaponEnhancedArts(next);
+                }}
+              />
+              <Select label="物品范围" value={location} options={LOCATION_OPTIONS} onChange={value => { setSelectedTemplateId(null); setLocation(value); }} />
+              <Checkbox
+                size="sm"
+                label="仅选当前加点达标的装备"
+                checked={statMode === 'fit_current'}
+                onChange={checked => {
+                  setSelectedTemplateId(null);
+                  setStatMode(checked ? 'fit_current' : 'any');
+                }}
+              />
+              <Checkbox
+                size="sm"
+                checked={lockedOnly}
+                onChange={checked => {
+                  setSelectedTemplateId(null);
+                  setLockedOnly(checked);
+                }}
+                label="仅使用已锁定装备与魂核"
+              />
+            </div>
+          </details>
         </div>
 
         {/* Right Results */}
         <div className="bs-results">
-          {error ? (
+          {validationError || error ? (
             <div className="bs-empty-state">
               <AlertTriangle size={24} style={{ color: 'var(--danger-ink)' }} />
-              <h3>计算失败</h3>
-              <p>{error}</p>
+              <h3>{validationError ? '请核对目标属性' : '计算失败'}</h3>
+              <p>{validationError || error}</p>
             </div>
           ) : selectedTargets.length === 0 ? (
             <div className="bs-empty-state">
@@ -1229,9 +1355,9 @@ export function StatCapPanel({
                   >
                     <span className="sc-hero-label">
                       <TrendingUp size={12} />
-                      当前库存即穿（0 加工）
+                      {needsPoints(response.inventory_as_is) ? '当前库存（0 加工，需补点）' : '当前库存即穿（0 加工）'}
                     </span>
-                    {renderHeroBody(response.inventory_as_is, '不花材料直接穿上', false)}
+                    {renderHeroBody(response.inventory_as_is, '无需加工或洗恩宠', false)}
                   </button>
                 )}
               </div>
@@ -1256,7 +1382,7 @@ export function StatCapPanel({
                     ))}
                     {activeBuild.active_sets.map((s) => (
                       <span key={s.set_name} className="bs-set-pill">
-                        <span>{s.set_name}</span>
+                        <span><EffectLink setName={s.set_name}>{s.set_name}</EffectLink></span>
                         <span className="sc-set-count">
                           {s.pieces}件{s.effective_pieces > s.pieces ? `→${s.effective_pieces}件` : ''}
                         </span>
@@ -1276,13 +1402,23 @@ export function StatCapPanel({
                       </span>
                     ))}
                     {activeBuild.has_minus_one && (
-                      <span className="tag" data-tone="accent">
+                      <Badge tone="accent">
                         组合 -1 生效
-                      </span>
+                      </Badge>
                     )}
                   </div>
                 )}
 
+                {activeBuild.truncated && <div className="bs-review">本次达到搜索上限，仅展示已找到的结果。
+                  {request && searchBudget < 960000 && <Button size="sm" onClick={() => setExtendedSearch({ request, budget: searchBudget * 2 })}>继续搜索</Button>}
+                </div>}
+                {changes.length > 0 && <div className="bs-review">{changes.join(' · ')}</div>}
+                {blocked && <div className="bs-review"><strong>{blocked}，仅供参考</strong></div>}
+                {viewTab === 'theoretical' && (
+                  <small>理论方案不受库存范围、锁定与固定物品限制，不能直接应用。
+                    {(agility === 'AA' || toughness === 'AA') && 'AA 档假设已有刚之深奥，实际还需刚 ≥150。'}
+                  </small>
+                )}
                 <div className="bs-metrics">
                   {isMultiMode && activeBuild.target_totals && activeBuild.target_totals.length > 0 ? (
                     activeBuild.target_totals.map((tt) => (
@@ -1393,7 +1529,7 @@ export function StatCapPanel({
                     <div className="sc-ext-box">
                       <div className="sc-ext-head">
                         <span className="sc-ext-title">
-                          外围常驻补齐（守护灵 / 武家 / 称号恩惠 / 装备技能）
+                          外围常驻已计入总值，需另行满足以下条件
                         </span>
                         {!isMultiMode && (
                           <strong className="sc-ext-total">{response.external.total_formatted}</strong>
@@ -1439,7 +1575,7 @@ export function StatCapPanel({
                               极限触发 {activeCombatBuffSummary.triggerFormatted}
                             </strong>
                             {activeCombatBuffSummary.cappedByLimit && (
-                              <span className="sc-cap-hit-pill">触及硬上限</span>
+                              <Badge tone="warning">触及硬上限</Badge>
                             )}
                           </div>
                         ) : (
@@ -1452,28 +1588,26 @@ export function StatCapPanel({
                         {response.combat_buffs.map((buff) => {
                           const checked = enabledBuffIds.includes(buff.id);
                           return (
-                            <label
-                              key={buff.id}
-                              className={checked ? 'sc-buff-chip active' : 'sc-buff-chip'}
-                              title={buff.condition_note}
-                            >
-                              <input
-                                type="checkbox"
+                            <span key={buff.id} title={buff.condition_note} className="sc-buff-chip" data-checked={checked}>
+                              <Checkbox
+                                size="sm"
                                 checked={checked}
                                 onChange={() => toggleCombatBuff(buff)}
+                                label={
+                                  <span className="sc-buff-label">
+                                    <span className="sc-buff-chip-cat">{buff.category_label}</span>
+                                    <span className="sc-buff-chip-name">{buff.name}</span>
+                                    <strong className="sc-buff-chip-val">{buff.value_formatted}</strong>
+                                    {buff.from_current_build && (
+                                      <span className="sc-buff-chip-tag">
+                                        <CheckCircle2 size={10} /> 配装已含
+                                      </span>
+                                    )}
+                                    {buff.exclusive_group && <span className="sc-buff-chip-excl">互斥</span>}
+                                  </span>
+                                }
                               />
-                              <span className="sc-buff-chip-cat">{buff.category_label}</span>
-                              <span className="sc-buff-chip-name">{buff.name}</span>
-                              <strong className="sc-buff-chip-val">{buff.value_formatted}</strong>
-                              {buff.from_current_build && (
-                                <span className="sc-buff-chip-tag">
-                                  <CheckCircle2 size={10} /> 配装已含
-                                </span>
-                              )}
-                              {buff.exclusive_group && (
-                                <span className="sc-buff-chip-excl">互斥</span>
-                              )}
-                            </label>
+                            </span>
                           );
                         })}
                       </div>
@@ -1501,9 +1635,9 @@ export function StatCapPanel({
                           <div key={slot.slot_key} className="bs-slot-card" data-empty="true">
                             <div className="bs-slot-card-head">
                               <span className="bs-slot-label">{slot.slot_label}</span>
-                              <span className="tag" data-tone="muted">
+                              <Badge tone="neutral">
                                 空槽
-                              </span>
+                              </Badge>
                             </div>
                             <small>当前筛选下无匹配物品，保留为空</small>
                           </div>
@@ -1543,15 +1677,21 @@ export function StatCapPanel({
                               )}
                             </span>
                             <span className="bs-slot-tags" onClick={(e) => e.stopPropagation()}>
+                              {slot.slot_key === 'scroll' && activeBuild.replaces_scroll_toughness && (
+                                <Badge tone="warning">需替换原坚忍度</Badge>
+                              )}
+                              {slot.slot_key === 'scroll' && toughness !== 'any' && activeBuild.scroll_toughness_max != null && (
+                                <Badge tone="neutral">坚忍度可洗至 +{activeBuild.scroll_toughness_max}</Badge>
+                              )}
                               {it && itemHasMinusOne(it) && (
-                                <span className="tag" data-tone="accent">
+                                <Badge tone="accent">
                                   -1
-                                </span>
+                                </Badge>
                               )}
                               {it && it.location === 'storehouse' && (
-                                <span className="tag" data-tone="muted">
+                                <Badge tone="neutral">
                                   仓库
-                                </span>
+                                </Badge>
                               )}
                               {!isMultiMode && (
                                 <strong className={`sc-slot-val${hasContribution ? ' has-val' : ''}`}>
@@ -1561,14 +1701,12 @@ export function StatCapPanel({
                                 </strong>
                               )}
                               {it && (
-                                <button
-                                  type="button"
-                                  className={`quiet sm bs-slot-action-btn ${isPinned ? 'danger-quiet' : ''}`}
-                                  title={
-                                    isPinned
-                                      ? '取消固定此槽位'
-                                      : '固定此件为必带装备，其余槽位重新求极限'
-                                  }
+                                <Button
+                                  className="item-toggle"
+                                  aria-pressed={isPinned}
+                                  size="xs"
+                                  variant={isPinned ? 'subtle' : 'ghost'}
+                                  title={isPinned ? '取消固定此槽位' : '固定此件为必带装备，其余槽位重新求极限'}
                                   onClick={() => togglePinSlot(slot, it)}
                                 >
                                   {isPinned ? (
@@ -1580,7 +1718,7 @@ export function StatCapPanel({
                                       <Pin size={11} /> 固定
                                     </>
                                   )}
-                                </button>
+                                </Button>
                               )}
                             </span>
                           </div>
@@ -1628,14 +1766,13 @@ export function StatCapPanel({
                             <div className="bs-temper-banner" onClick={(e) => e.stopPropagation()}>
                               <span>{slot.action_hint}</span>
                               {plannerAvailable && (
-                                <button
-                                  type="button"
-                                  className="sm bs-slot-action-btn"
+                                <Button
+                                  size="sm"
                                   title="打开只读洗词条/洗恩宠规划器查看路线（已自动预填目标）"
                                   onClick={() => openSlotPlanner(slot)}
                                 >
                                   <Wrench size={11} /> 看洗法
-                                </button>
+                                </Button>
                               )}
                             </div>
                           )}
@@ -1682,7 +1819,11 @@ export function StatCapPanel({
       {plannerTarget?.kind === 'scroll' && (
         <ScrollPlannerDialog
           item={plannerTarget.item}
-          initialTargetPrefixes={response?.target_prefixes}
+          protectBuild
+          allowReplaceOtherUltimates
+          buildTargets={plannerTarget.scrollTargets}
+          protectedPrefixes={plannerTarget.protectedPrefixes}
+          allowReplaceToughness={plannerTarget.allowReplaceToughness}
           onClose={() => setPlannerTarget(null)}
         />
       )}

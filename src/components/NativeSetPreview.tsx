@@ -1,3 +1,4 @@
+import { Badge, Button, Table } from '@chrislincp/air-ui';
 import { AlertTriangle, CheckCircle2, Copy, Trash2, Undo2 } from 'lucide-react';
 import { computeCharacterLevel, defaultAttributes } from '../storage/builds';
 import { setDisplayName } from '../storage/setNames';
@@ -18,7 +19,7 @@ interface NativeSetPreviewProps {
 
 function NativeSlotTable({ list }: { list: NativeSetItemRef[] }) {
   return (
-    <table className="slot-table">
+    <Table compact>
       <tbody>
         {list.map((r) => (
           <tr key={`${r.set_slot}-${r.inv_index}`}>
@@ -38,23 +39,23 @@ function NativeSlotTable({ list }: { list: NativeSetItemRef[] }) {
             </td>
             <td style={{ width: 88, textAlign: 'right' }}>
               {r.resolved_inv_index != null && r.resolved_inv_index !== r.inv_index && (
-                <span className="tag" title={`原索引 ${r.inv_index}，当前索引 ${r.resolved_inv_index}。复制方案时使用当前索引。`}>已找回</span>
+                <Badge title={`原索引 ${r.inv_index}，当前索引 ${r.resolved_inv_index}。复制方案时使用当前索引。`}>已找回</Badge>
               )}
               {r.present_in ? (
-                <span className="tag" data-tone="success">
+                <Badge tone="success">
                   <CheckCircle2 size={10} />{' '}
                   {r.present_in === 'backpack' ? '背包' : r.present_in === 'storehouse' ? '仓库' : '绘卷'}
-                </span>
+                </Badge>
               ) : (
-                <span className="tag" data-tone="danger">
+                <Badge tone="danger">
                   <AlertTriangle size={10} /> 缺失
-                </span>
+                </Badge>
               )}
             </td>
           </tr>
         ))}
       </tbody>
-    </table>
+    </Table>
   );
 }
 
@@ -84,9 +85,9 @@ export function NativeSetPreview({
             <h2 style={{ margin: 0 }}>
               {nativeSet.name}（游戏原生战斗准备）
               {markedDelete && (
-                <span className="tag" data-tone="danger" style={{ marginLeft: 8 }}>
+                <Badge tone="danger" style={{ marginLeft: 8 }}>
                   已标记待删除
-                </span>
+                </Badge>
               )}
             </h2>
             <span style={{ fontSize: '0.76rem', color: 'var(--muted)' }}>
@@ -102,25 +103,20 @@ export function NativeSetPreview({
             )}
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button
-              type="button"
-              className="primary sm"
+            <Button
+              size="sm"
+              variant="primary"
               title="复制为可编辑本地方案"
               onClick={() => onCopyToDraft(nativeSet)}
             >
               <Copy size={12} /> 复制为可编辑方案
-            </button>
-            <button
-              type="button"
-              className="sm"
-              disabled={!nativeWritable || reserved}
-              onClick={onRename}
-            >
+            </Button>
+            <Button size="sm" disabled={!nativeWritable || reserved} onClick={onRename}>
               重命名
-            </button>
-            <button
-              type="button"
-              className={`sm ${markedDelete ? '' : 'danger-quiet'}`}
+            </Button>
+            <Button
+              size="sm"
+              variant={markedDelete ? 'secondary' : 'danger-soft'}
               disabled={!nativeWritable || edited}
               onClick={() => onToggleDelete(nativeSet.index)}
             >
@@ -133,7 +129,7 @@ export function NativeSetPreview({
                   <Trash2 size={12} /> 暂存删除
                 </>
               )}
-            </button>
+            </Button>
           </div>
         </div>
       </section>
@@ -143,9 +139,9 @@ export function NativeSetPreview({
           <h3>
             武士风格（{samuraiItems.length} 件）
             {samGs && (
-              <span className="tag" data-tone="accent" style={{ marginLeft: 8, fontWeight: 500 }}>
+              <Badge tone="accent" style={{ marginLeft: 8 }}>
                 守护灵：{samGs.name} Lv.{samGs.level}
-              </span>
+              </Badge>
             )}
           </h3>
           <NativeSlotTable list={samuraiItems} />
@@ -154,9 +150,9 @@ export function NativeSetPreview({
           <h3>
             忍者风格（{ninjaItems.length} 件）
             {ninGs && (
-              <span className="tag" data-tone="accent" style={{ marginLeft: 8, fontWeight: 500 }}>
+              <Badge tone="accent" style={{ marginLeft: 8 }}>
                 守护灵：{ninGs.name} Lv.{ninGs.level}
-              </span>
+              </Badge>
             )}
           </h3>
           <NativeSlotTable list={ninjaItems} />

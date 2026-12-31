@@ -723,6 +723,32 @@ impl ScrollRules {
         Ok((new_grade, chosen_id, eff.group_key))
     }
 
+    /// 观星与配装共用候选规则，配装只需要目标组的数值，无需生成全量展示文案。
+    pub(crate) fn eligible_effects_for_scroll(
+        &self,
+        item_id: u16,
+        grade: u8,
+        has_special_slot: bool,
+    ) -> Result<impl Iterator<Item = &ScrollEffectRule>, String> {
+        let ng = Self::playthrough(item_id)?;
+        let school = self
+            .scroll_items
+            .iter()
+            .find(|it| it.item_id == item_id)
+            .map(|it| it.school)
+            .ok_or_else(|| format!("unknown scroll item {item_id:#06x}"))?;
+
+        Ok(self.effects.iter().filter(move |eff| {
+            eff.weights_59_62.iter().any(|&w| w != 0)
+                && eff.flags & 64 != 0
+                && (!eff.is_special_pool() || has_special_slot)
+                && (eff.flags & 4 == 0 || school & 2048 != 0)
+                && (eff.flags & 8 == 0 || school & 4096 != 0)
+                && self.effect_weight(eff, 60, ng, grade) > 0
+                && self.groups.contains_key(&eff.group_key)
+        }))
+    }
+
     /// List all unique eligible target affixes (grouped by prefix) for a given scroll.
     pub fn eligible_targets_for_scroll(
         &self,
@@ -732,32 +758,9 @@ impl ScrollRules {
         has_special_slot: bool,
         catalog: &GameCatalog,
     ) -> Result<Vec<ScrollPoolOption>, String> {
-        let ng = Self::playthrough(item_id)?;
-        let school = self
-            .scroll_items
-            .iter()
-            .find(|it| it.item_id == item_id)
-            .map(|it| it.school)
-            .ok_or_else(|| format!("unknown scroll item {item_id:#06x}"))?;
-
         let mut by_prefix: HashMap<u16, ScrollPoolOption> = HashMap::new();
         let mut values_by_prefix: HashMap<u16, BTreeSet<i32>> = HashMap::new();
-        for eff in &self.effects {
-            if !eff.weights_59_62.iter().any(|&w| w != 0) || (eff.flags & 64) == 0 {
-                continue;
-            }
-            if eff.is_special_pool() && !has_special_slot {
-                continue;
-            }
-            if ((eff.flags & 4) != 0 && (school & 2048) == 0)
-                || ((eff.flags & 8) != 0 && (school & 4096) == 0)
-            {
-                continue;
-            }
-            let w = self.effect_weight(eff, 60, ng, grade);
-            if w == 0 {
-                continue;
-            }
+        for eff in self.eligible_effects_for_scroll(item_id, grade, has_special_slot)? {
             let Some(grp) = self.groups.get(&eff.group_key) else {
                 continue;
             };

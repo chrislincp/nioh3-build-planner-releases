@@ -1,34 +1,44 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Badge, Button, Checkbox, Dialog, Input, SearchInput, SegmentedControl, Select as AirSelect, Spinner, Tabs } from '@chrislincp/air-ui';
+import { Activity, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
-  CheckCircle2,
+  Columns2,
   ChevronDown,
   Pin,
   PinOff,
   Plus,
   RotateCcw,
-  Search,
   Sparkles,
   Trash2,
   Wrench,
   X,
 } from 'lucide-react';
-import { Dialog } from './Dialog';
+import { baseOptions } from './baseOptions';
+import { BuildCompareDialog } from './BuildCompareDialog';
+import { EffectLink } from './EffectInfo';
+import { materialPlan, statMaterials, type MaterialPlan, type Material } from '../storage/materials';
+import { buildTemperLimits } from '../api';
+import { ScrollPlannerDialog } from './ScrollPlannerDialog';
+import { applyYangCores } from '../storage/soulCores';
 import { EquipmentPlannerDialog } from './EquipmentPlannerDialog';
 import { ItemSummary } from './ItemSummary';
+import { AGILITY_OPTIONS } from './solverOptions';
 import { MultiSelectCombobox, Select, type SelectOption } from './Select';
 import { StarPriorityList } from './StarPriorityList';
 import { StatCapPanel } from './StatCapPanel';
-import { buildEnhancedArtOptions, EnhancedArtSelect, pruneEnhancedArts, WeaponTraitRow, type EnhancedArtMode } from './WeaponMark';
+import { buildEnhancedArtOptions, pruneEnhancedArts, WeaponTraitRow } from './WeaponMark';
+import { readSolverArts, solverArtNotice, SolverArtSelect } from './SolverArtSelect';
 import { isVisibleSetName } from './ItemSearchFields';
 import { matchesStyle, type useEquipmentStyle } from './useEquipmentStyle';
 import {
   STYLE_EQUIP_SLOTS,
+  draftItemKey,
   computeDraftActiveSets,
   getEtherealBonusCandidate,
   itemFitsEquipSlot,
-  type AttributeKey,
+  NIOH3_ATTRIBUTES,
+  getUnmetStatReqs,
   type BuildDraft,
 } from '../storage/builds';
 import {
@@ -36,6 +46,7 @@ import {
   SOLVER_SLOTS,
   deleteSolverTemplate,
   describeSolverConfig,
+  describeCoreToughness,
   isRestrictedGrace,
   isTemperableGracePiece,
   itemActiveSetName,
@@ -48,6 +59,7 @@ import {
   type ToughnessTarget,
   type DiagnosisAction,
   type SolverLocation,
+  fixedArmorEffects, itemMatchesSlot, type SolverExtras,
   type SolverPriorityMode,
   type SolverSetTarget,
   type SolverSlotKey,
@@ -60,6 +72,8 @@ import {
 import type { CodexPayload, InventoryItem, SetBonusDef, StatCapBuildResult } from '../types';
 import './buildSolver.css';
 
+export type SolverAction = 'compare' | 'update' | 'copy';
+
 interface BuildSolverDialogProps {
   open: boolean;
   initialStyle: SolverStyle;
@@ -68,34 +82,35 @@ interface BuildSolverDialogProps {
   activeDraft: BuildDraft;
   itemByUid: ReadonlyMap<number, InventoryItem>;
   scrollByKey: ReadonlyMap<string, InventoryItem>;
-  maxCharLevel: number | null;
+  budgetLevel: number;
+  minimums: BuildDraft['attributes'];
   canPlanEquipment: boolean;
   canPlanSoulCore?: boolean;
   canPlanScroll?: boolean;
   getItemStyle: ReturnType<typeof useEquipmentStyle>;
+  assumptions: {powerSkill:boolean; clanToughness:number};
+  onAssumptions: (value: {powerSkill:boolean; clanToughness:number})=>void;
+  reserved: ReadonlyMap<string,Material>;
   onApply: (
     style: SolverStyle,
     solution: SolverSolution,
-    applyAttributes: boolean,
+    plan: MaterialPlan, action: SolverAction,
   ) => void;
   onApplyStatCap?: (
     style: SolverStyle,
     build: StatCapBuildResult,
+    plan: MaterialPlan, action: SolverAction,
+    primaryStat: string,
     recommendedGuardianSpiritId?: number | null,
   ) => void;
   onClose: () => void;
 }
 
+const EMPTY_SETS: SetBonusDef[] = [];
 const MAX_TARGETS = 4;
 const PIN_PAGE_LIMIT = 120;
 const NINJA_WEAPON_LABELS: Record<string, string> = { 刀: '忍刀', 双刀: '忍双刀', 手甲: '手甲钩' };
 const SLOT_LABEL = new Map<SolverSlotKey, string>(SOLVER_SLOTS.map((s) => [s.key, s.label]));
-
-const AGILITY_OPTIONS: readonly SelectOption<AgilityTarget>[] = [
-  { value: 'any', label: '不限' },
-  { value: 'B', label: 'B 敏 (≤70%)' },
-  { value: 'A', label: 'A 敏 (≤30%)' },
-];
 
 const TOUGHNESS_OPTIONS: readonly SelectOption<ToughnessTarget>[] = [
   { value: 'any', label: '不限' },
@@ -115,19 +130,12 @@ const LOCATION_OPTIONS: readonly SelectOption<SolverLocation>[] = [
   { value: 'backpack', label: '仅背包' },
 ];
 
-const STAT_MODE_OPTIONS: readonly SelectOption<StatConstraintMode>[] = [
-  { value: 'any', label: '不限（可后补点）' },
-  { value: 'fit_current', label: '仅当前加点达标' },
-];
-
 interface TargetRow extends SolverSetTarget {
-  id: number;
+  id: string;
 }
 
-let nextTargetRowId = 1;
-
 function makeTargetRow(setName = '', targetPieces = 2, requireEthereal = false): TargetRow {
-  return { id: nextTargetRowId++, setName, targetPieces, requireEthereal };
+  return { id: crypto.randomUUID(), setName, targetPieces, requireEthereal };
 }
 
 function setTierOptions(def: SetBonusDef | undefined): SelectOption<number>[] {
@@ -149,6 +157,31 @@ function defaultPiecesForSet(def: SetBonusDef | undefined): number {
 
 function shortGrace(name: string): string {
   return name.replace(/的恩宠$/, '');
+}
+
+// 只描述展示方案之间可核对的差异，不用界面分数重排求解结果。
+function recommendation(best: SolverSolution, alternative: SolverSolution | undefined, priority: SolverPriorityMode, stars: string[]) {
+  if (alternative) {
+    const extraGear = Object.keys(best.slots).length - Object.keys(alternative.slots).length;
+    const extraEthereal = best.etherealCount - alternative.etherealCount;
+    const extraStars = best.preferredStarHits.length - alternative.preferredStarHits.length;
+    const prefix = '比方案 2 ';
+    if (extraGear > 0) return prefix + `多装备 ${extraGear} 件`;
+    if (priority === 'ethereal' && extraEthereal > 0) return prefix + `多 ${extraEthereal} 件神宝`;
+    if (extraStars > 0) return prefix + `多命中 ${extraStars} 种偏好星号`;
+    for (const name of stars) {
+      const hits = (s: SolverSolution) => s.preferredStarHits.find(h => h.name === name)?.count ?? 0;
+      const diff = hits(best) - hits(alternative);
+      if (diff > 0) return prefix + `多 ${diff} 条「${name}」`;
+      if (diff < 0) break;
+    }
+    if (extraEthereal > 0) return prefix + `多 ${extraEthereal} 件神宝`;
+    if (best.temperCount < alternative.temperCount) return prefix + `少洗 ${alternative.temperCount - best.temperCount} 件恩宠`;
+    if (best.starCount > alternative.starCount) return prefix + `多 ${best.starCount - alternative.starCount} 条非挂件星号`;
+    if (best.totalPlus > alternative.totalPlus) return prefix + `装备＋值合计高 ${best.totalPlus - alternative.totalPlus}`;
+    if (best.toughness > alternative.toughness) return prefix + `现有坚忍度高 ${best.toughness - alternative.toughness}`;
+  }
+  return stars.length && priority === 'stars' ? '满足套装条件，优先覆盖偏好星号' : '满足套装条件，优先搭配神宝';
 }
 
 function itemSlotKeys(item: InventoryItem): SolverSlotKey[] {
@@ -175,16 +208,23 @@ export function BuildSolverDialog({
   activeDraft,
   itemByUid,
   scrollByKey,
-  maxCharLevel,
+  budgetLevel, minimums,
   canPlanEquipment,
   canPlanSoulCore = false,
   canPlanScroll = false,
   getItemStyle,
-  onApply,
+  onApply, reserved, assumptions, onAssumptions,
   onApplyStatCap,
   onClose,
 }: BuildSolverDialogProps) {
+  const [primaryStat,setPrimaryStat] = useState('');
   const [solverMode, setSolverMode] = useState<'set' | 'stat_cap'>('set');
+  const [artNotice, setArtNotice] = useState('');
+  useEffect(() => {
+    if (!artNotice) return;
+    const timer = window.setTimeout(() => setArtNotice(''), 7000);
+    return () => window.clearTimeout(timer);
+  }, [artNotice]);
   const [statCapSelection, setStatCapSelection] = useState<{
     build: StatCapBuildResult | null;
     style: SolverStyle;
@@ -203,7 +243,43 @@ export function BuildSolverDialog({
     [],
   );
   const [style, setStyle] = useState<SolverStyle>(initialStyle);
-  const [targets, setTargets] = useState<TargetRow[]>(() => [makeTargetRow()]);
+  const [extras, setExtras] = useState<SolverExtras>({
+    swapCores: DEFAULT_SOLVER_CONFIG.swapCores,
+    scrollTemper: DEFAULT_SOLVER_CONFIG.scrollTemper,
+  });
+  const [activeBaseSlots, setActiveBaseSlots] = useState<string[]>([]);
+  const [budget, setBudget] = useState(250000);
+  const [pool, setPool] = useState<{
+    items: InventoryItem[];
+    codex: CodexPayload | null;
+    limits: Record<string, number>;
+    failed: boolean;
+  }>();
+  const poolReady = pool?.items === items && pool.codex === codex;
+  useEffect(() => {
+    if (!open) {
+      if (pool && (!poolReady || pool.failed)) setPool(undefined);
+      return;
+    }
+    if (poolReady) return;
+    let active = true;
+    buildTemperLimits().then(limits => {
+      if (active) setPool({ items, codex, limits, failed: !!(limits['missing/armor'] || limits['missing/scroll']) });
+    }).catch(() => {
+      if (active) setPool({ items, codex, limits: {}, failed: true });
+    });
+    return () => { active = false; };
+  }, [open, items, codex, pool, poolReady]);
+
+  // 空行只改变表单，保持有效目标的引用，避免重算和丢失备选。
+  const [{ targets, activeTargets }, setTargetRows] = useState(() => ({
+    targets: [makeTargetRow()], activeTargets: [] as TargetRow[],
+  }));
+  const setTargets = (rows: TargetRow[]) => {
+    const filled = rows.filter(row => row.setName.trim());
+    const unchanged = filled.length === activeTargets.length && filled.every((row, i) => row === activeTargets[i]);
+    setTargetRows({ targets: rows, activeTargets: unchanged ? activeTargets : filled });
+  };
   const [allowGraceTemper, setAllowGraceTemper] = useState(DEFAULT_SOLVER_CONFIG.allowGraceTemper);
   const [agility, setAgility] = useState<AgilityTarget>(DEFAULT_SOLVER_CONFIG.agility);
   const [toughness, setToughness] = useState<ToughnessTarget>(DEFAULT_SOLVER_CONFIG.toughness ?? 'any');
@@ -216,12 +292,7 @@ export function BuildSolverDialog({
   const [statMode, setStatMode] = useState<StatConstraintMode>(DEFAULT_SOLVER_CONFIG.statMode);
   const [mainWeaponCategory, setMainWeaponCategory] = useState(DEFAULT_SOLVER_CONFIG.mainWeaponCategory);
   const [subWeaponCategory, setSubWeaponCategory] = useState(DEFAULT_SOLVER_CONFIG.subWeaponCategory);
-  const [mainWeaponEnhancedArtMode, setMainWeaponEnhancedArtMode] = useState<EnhancedArtMode>(
-    DEFAULT_SOLVER_CONFIG.mainWeaponEnhancedArtMode ?? 'any',
-  );
-  const [mainWeaponEnhancedArts, setMainWeaponEnhancedArts] = useState<string[]>(
-    DEFAULT_SOLVER_CONFIG.mainWeaponEnhancedArts ?? [],
-  );
+  const [mainWeaponEnhancedArts, setMainWeaponEnhancedArts] = useState<string[]>([]);
   const [subWeaponAsPendant, setSubWeaponAsPendant] = useState(DEFAULT_SOLVER_CONFIG.subWeaponAsPendant);
   const [rangedAsPendant, setRangedAsPendant] = useState(DEFAULT_SOLVER_CONFIG.rangedAsPendant);
   const [pinnedSlots, setPinnedSlots] = useState<Partial<Record<SolverSlotKey, InventoryItem>>>({});
@@ -229,17 +300,23 @@ export function BuildSolverDialog({
 
   // Right-pane dual-priority view tab ('ethereal' vs 'stars')
   const [priorityTab, setPriorityTab] = useState<SolverPriorityMode>('ethereal');
-  const [selectedPlanIdx, setSelectedPlanIdx] = useState(0);
+  const [comparing, setComparing] = useState(false);
+  const [selectionChanged, setSelectionChanged] = useState(false);
+  const [selectedPlanId, setSelectedPlanId] = useState<string | null>(null);
   const [expandedSlot, setExpandedSlot] = useState<SolverSlotKey | null>(null);
-  const [applyAttrs, setApplyAttrs] = useState(false);
 
   // Global solver templates
   const [templates, setTemplates] = useState<SolverTemplate[]>(() => loadSolverTemplates());
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
+  const [templateError, setTemplateError] = useState('');
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
   const [saveTargetId, setSaveTargetId] = useState('');
   const [saveTplName, setSaveTplName] = useState('');
   const templateDetailsRef = useRef<HTMLDetailsElement>(null);
+  const closeSaveTemplate = () => {
+    setTemplateError('');
+    setShowSaveTemplate(false);
+  };
 
   // Direct pin picker state (rendered inside right pane)
   const [pickingPins, setPickingPins] = useState(false);
@@ -248,33 +325,44 @@ export function BuildSolverDialog({
   const [pinVisibleCount, setPinVisibleCount] = useState(PIN_PAGE_LIMIT);
 
   // Direct EquipmentPlannerDialog preview for a tempered item
-  const [temperPreview, setTemperPreview] = useState<{ item: InventoryItem; targetGrace: string } | null>(null);
+  const [temperPreview, setTemperPreview] = useState<{ item: InventoryItem; targetGrace?: string; prefixes?: number[]; toughness?:number } | null>(null);
 
-  const dialogRef = useRef<HTMLDialogElement>(null);
-
-  useEffect(() => {
-    const dlg = dialogRef.current;
-    if (!dlg) return;
-    if (open) {
-      setStyle(initialStyle);
-      setSelectedPlanIdx(0);
+  const [confirmUpdate, setConfirmUpdate] = useState(false);
+  const wasOpen = useRef(false);
+  useLayoutEffect(() => {
+    if (open && !wasOpen.current) {
+      setArtNotice('');
+      handleStyleChange(initialStyle);
+      setExtras(prev => prev.powerSkill === assumptions.powerSkill && prev.clanToughness === assumptions.clanToughness
+        ? prev : { ...prev, ...assumptions });
       setExpandedSlot(null);
-      setApplyAttrs(false);
       setPickingPins(false);
-      setShowSaveTemplate(false);
+      closeSaveTemplate();
       setTemperPreview(null);
-      if (!dlg.open) dlg.showModal();
-    } else if (dlg.open) {
-      dlg.close();
+      setConfirmUpdate(false);
     }
-  }, [open, initialStyle]);
+    wasOpen.current = open;
+  }, [open, initialStyle, assumptions]);
 
+  const changeExtras = (patch: SolverExtras) => {
+    markEdited();
+    setExtras(prev => ({...prev, ...patch}));
+    if (patch.powerSkill !== undefined || patch.clanToughness !== undefined) {
+      onAssumptions({ powerSkill: patch.powerSkill ?? !!extras.powerSkill,
+        clanToughness: patch.clanToughness ?? extras.clanToughness ?? 0 });
+    }
+  };
   const markEdited = () => {
+    setBudget(250000);
     if (selectedTemplateId !== null) setSelectedTemplateId(null);
   };
 
-  const applyConfig = (cfg: SolverTemplateConfig) => {
-    setStyle(cfg.style);
+  const applyConfig = (cfg: SolverTemplateConfig, notice = '') => {
+    handleStyleChange(cfg.style);
+    const {swapCores, scrollTemper, immediate, bases, starMinimums} = cfg;
+    setExtras({...assumptions, swapCores, scrollTemper, immediate, bases, starMinimums, fixedEffect: cfg.fixedEffect});
+    setActiveBaseSlots(Object.keys(bases ?? {}));
+    setBudget(250000);
     setTargets(
       cfg.targets.length > 0
         ? cfg.targets.map((t) => makeTargetRow(t.setName, t.targetPieces, t.requireEthereal))
@@ -290,31 +378,37 @@ export function BuildSolverDialog({
     setStatMode(cfg.statMode);
     setMainWeaponCategory(cfg.mainWeaponCategory);
     setSubWeaponCategory(cfg.subWeaponCategory);
-    setMainWeaponEnhancedArtMode(cfg.mainWeaponEnhancedArtMode ?? 'any');
-    setMainWeaponEnhancedArts([...(cfg.mainWeaponEnhancedArts ?? [])]);
+    setArtNotice(notice);
+    setMainWeaponEnhancedArts(readSolverArts(cfg));
     setSubWeaponAsPendant(cfg.subWeaponAsPendant);
     setRangedAsPendant(cfg.rangedAsPendant);
     setPreferredStars([...cfg.preferredStars]);
-    setSelectedPlanIdx(0);
+    setSelectionChanged(false);
+    setSelectedPlanId(null);
     setExpandedSlot(null);
   };
 
   const handleStyleChange = (next: SolverStyle) => {
     if (next === style) return;
+    setArtNotice('');
     setStyle(next);
+    setExtras(prev => ({...prev, bases:{}, fixedEffect: undefined}));
+    setActiveBaseSlots([]);
     setMainWeaponCategory('all');
     setSubWeaponCategory('all');
-    setMainWeaponEnhancedArtMode('any');
     setMainWeaponEnhancedArts([]);
     setPinnedSlots({});
-    setSelectedPlanIdx(0);
+    setSelectionChanged(false);
+    setSelectedPlanId(null);
     setExpandedSlot(null);
+    setPickingPins(false);
     setPinSlotFilter('all');
-    setSelectedTemplateId(null);
-    setShowSaveTemplate(false);
+    setPinQuery('');
+    markEdited();
+    closeSaveTemplate();
   };
 
-  const codexSets = codex?.sets ?? [];
+  const codexSets = codex?.sets ?? EMPTY_SETS;
   const defByName = useMemo(() => new Map(codexSets.map((s) => [s.name, s])), [codexSets]);
 
   // Active draft's filled slots for the current style (for 1-click import)
@@ -353,12 +447,24 @@ export function BuildSolverDialog({
     [items, getItemStyle, style],
   );
 
+  const armorBases = useMemo(() => STYLE_EQUIP_SLOTS.filter(s => s.group === '防具').map(slot => {
+    const options = baseOptions(styleScopedItems.filter(i => itemFitsEquipSlot(i, slot.key)), getItemStyle, 'armor');
+    return { ...slot, options };
+  }), [styleScopedItems, getItemStyle]);
+  const fixedOptions = useMemo(() => {
+    const names = new Set(styleScopedItems.flatMap(fixedArmorEffects));
+    if (extras.fixedEffect) names.add(extras.fixedEffect);
+    return [{ value: '', label: '不限固有词条' }, ...[...names].sort((a,b) => a.localeCompare(b, 'zh-CN'))
+      .map(name => ({ value: name, label: name }))];
+  }, [styleScopedItems, extras.fixedEffect]);
+  const families = [...new Set(armorBases.flatMap(s => s.options.map(o=>o.family)))].filter(name =>
+    armorBases.filter(s=>s.options.some(o=>o.family === name)).length >= 2);
   const hasAnyMinusOne = useMemo(
     () => styleScopedItems.some((it) => itemHasMinusOne(it)),
     [styleScopedItems],
   );
 
-  const setOptions = useMemo<SelectOption<string>[]>(() => {
+  const setOptions = useMemo(() => {
     const ownedCounts = new Map<string, number>();
     for (const it of styleScopedItems) {
       const name = itemActiveSetName(it);
@@ -368,6 +474,11 @@ export function BuildSolverDialog({
     for (const s of codexSets) {
       if (!s.name || !isVisibleSetName(s.name)) continue;
       map.set(s.name, { isGrace: s.is_grace, owned: ownedCounts.get(s.name) ?? 0 });
+    }
+    for (const { setName } of activeTargets) {
+      if (setName && !map.has(setName) && !ownedCounts.has(setName)) {
+        map.set(setName, { isGrace: setName.includes('恩宠'), owned: 0 });
+      }
     }
     for (const [name, owned] of ownedCounts.entries()) {
       if (!map.has(name) && isVisibleSetName(name)) {
@@ -383,15 +494,16 @@ export function BuildSolverDialog({
       )
       .map(([name, info]) => {
         const restricted = isRestrictedGrace(name);
-        const countLabel = info.owned > 0 ? `${info.owned} 件` : info.isGrace ? '恩宠' : '套装';
+        const countLabel = `库存 ${info.owned} 件`;
         return {
           value: name,
           label: name,
+          owned: info.owned,
           hint: restricted ? `${countLabel} · 不可洗` : countLabel,
           keywords: [info.isGrace ? '恩宠' : '套装', ...(restricted ? ['不可洗', '修罗'] : [])],
         };
       });
-  }, [codexSets, styleScopedItems]);
+  }, [codexSets, styleScopedItems, activeTargets]);
 
   const weaponOptions = useMemo<SelectOption<string>[]>(() => {
     const counts = new Map<string, number>();
@@ -399,15 +511,19 @@ export function BuildSolverDialog({
       if (!itemFitsEquipSlot(it, 'main_weapon')) continue;
       if (it.category) counts.set(it.category, (counts.get(it.category) ?? 0) + 1);
     }
+    const weaponLabel = (cat: string) => style === 'ninja' ? (NINJA_WEAPON_LABELS[cat] ?? cat) : cat;
     const list = Array.from(counts.entries())
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh-CN'))
       .map(([cat, count]) => ({
         value: cat,
-        label: style === 'ninja' ? (NINJA_WEAPON_LABELS[cat] ?? cat) : cat,
+        label: weaponLabel(cat),
         hint: `${count} 把`,
       }));
+    for (const cat of new Set([mainWeaponCategory, subWeaponCategory])) {
+      if (cat !== 'all' && !counts.has(cat)) list.push({ value: cat, label: weaponLabel(cat), hint: '暂无库存' });
+    }
     return [{ value: 'all', label: '不限' }, ...list];
-  }, [styleScopedItems, style]);
+  }, [styleScopedItems, style, mainWeaponCategory, subWeaponCategory]);
 
   const starOptions = useMemo<SelectOption<string>[]>(() => {
     const counts = new Map<string, number>();
@@ -438,14 +554,9 @@ export function BuildSolverDialog({
     [items, getItemStyle, style, codex?.enhanced_martial_arts, mainWeaponCategory],
   );
 
-  const activeTargets = useMemo(
-    () => targets.filter((t) => t.setName.trim().length > 0),
-    [targets],
-  );
-
   const currentConfig: SolverTemplateConfig = useMemo(
     () => ({
-      style,
+      ...extras, style,
       targets: activeTargets.map(({ setName, targetPieces, requireEthereal }) => ({
         setName,
         targetPieces,
@@ -461,14 +572,14 @@ export function BuildSolverDialog({
       statMode,
       mainWeaponCategory,
       subWeaponCategory,
-      mainWeaponEnhancedArtMode,
+      mainWeaponEnhancedArtMode: 'any',
       mainWeaponEnhancedArts,
       subWeaponAsPendant,
       rangedAsPendant,
       preferredStars,
     }),
     [
-      style,
+      extras, style,
       activeTargets,
       allowGraceTemper,
       agility,
@@ -480,7 +591,6 @@ export function BuildSolverDialog({
       statMode,
       mainWeaponCategory,
       subWeaponCategory,
-      mainWeaponEnhancedArtMode,
       mainWeaponEnhancedArts,
       subWeaponAsPendant,
       rangedAsPendant,
@@ -494,6 +604,7 @@ export function BuildSolverDialog({
   );
 
   const openSaveTemplate = () => {
+    setTemplateError('');
     const activeTpl = selectedTemplateId
       ? styleTemplates.find((t) => t.id === selectedTemplateId)
       : undefined;
@@ -506,34 +617,42 @@ export function BuildSolverDialog({
   };
 
   const handleSaveTemplate = () => {
-    if (!saveTplName.trim()) return;
+    if (!saveTplName.trim() || !activeTargets.length) return;
     const { templates: next, saved } = upsertSolverTemplate(templates, {
       id: saveTargetId || undefined,
       name: saveTplName,
-      config: currentConfig,
+      config: { ...currentConfig, powerSkill: false, clanToughness: 0 },
     });
+    if (!saveSolverTemplates(next)) {
+      setTemplateError('模板保存失败，请检查本地存储空间后重试。');
+      return;
+    }
     setTemplates(next);
-    saveSolverTemplates(next);
     setSelectedTemplateId(saved.id);
-    setShowSaveTemplate(false);
+    closeSaveTemplate();
     if (templateDetailsRef.current) templateDetailsRef.current.open = true;
   };
 
   const handleSelectTemplate = (tpl?: SolverTemplate) => {
+    closeSaveTemplate();
     if (!tpl || tpl.id === selectedTemplateId) {
       setSelectedTemplateId(null);
       applyConfig({ ...DEFAULT_SOLVER_CONFIG, style });
       return;
     }
+    applyConfig(tpl.config, solverArtNotice('set', tpl));
     setSelectedTemplateId(tpl.id);
-    applyConfig(tpl.config);
     setPickingPins(false);
   };
 
   const handleDeleteTemplate = (id: string) => {
     const next = deleteSolverTemplate(templates, id);
+    if (!saveSolverTemplates(next)) {
+      setTemplateError('模板删除失败，请检查本地存储空间后重试。');
+      return;
+    }
     setTemplates(next);
-    saveSolverTemplates(next);
+    setTemplateError('');
     if (selectedTemplateId === id) setSelectedTemplateId(null);
     if (saveTargetId === id) setSaveTargetId('');
   };
@@ -547,26 +666,38 @@ export function BuildSolverDialog({
     return { need, over: need > SOLVER_SLOTS.length };
   }, [activeTargets, hasAnyMinusOne]);
 
+  const bonusesSummary = useMemo(() => {
+    const parts: string[] = [];
+    if (extras.powerSkill) parts.push('刚力之法');
+    if (extras.clanToughness) parts.push(`武家+${extras.clanToughness}`);
+    if (extras.swapCores) parts.push('可换阳魂核');
+    if (!extras.immediate && extras.scrollTemper) parts.push('洗绘卷');
+    return parts.length > 0 ? parts.join(' · ') : '默认';
+  }, [extras.powerSkill, extras.clanToughness, extras.immediate, extras.swapCores, extras.scrollTemper]);
+
+  const autoAllocate = !extras.immediate && statMode === 'any';
   const moreConstraintsSummary = useMemo(() => {
     const parts: string[] = [];
-    if (subWeaponAsPendant && rangedAsPendant) parts.push('副+远程挂件');
-    else if (subWeaponAsPendant) parts.push('副武器挂件');
-    else if (rangedAsPendant) parts.push('远程挂件');
-    else parts.push('全武器计词条');
-    if (location === 'backpack') parts.push('仅背包');
-    if (lockedOnly) parts.push('仅已锁定');
-    if (statMode === 'fit_current') parts.push('当前加点达标');
-    if (mainWeaponCategory !== 'all') {
-      parts.push(`主:${style === 'ninja' ? (NINJA_WEAPON_LABELS[mainWeaponCategory] ?? mainWeaponCategory) : mainWeaponCategory}`);
-    }
-    if (mainWeaponEnhancedArtMode === 'has') parts.push('有强化武技');
-    else if (mainWeaponEnhancedArtMode === 'none') parts.push('无强化武技');
-    if (mainWeaponEnhancedArts.length > 0) parts.push(`强化:${mainWeaponEnhancedArts.join('/')}`);
+    if (mainWeaponEnhancedArts.length) parts.push(`强化武技 · ${mainWeaponEnhancedArts.join('、')}`);
     if (subWeaponCategory !== 'all') {
       parts.push(`副:${style === 'ninja' ? (NINJA_WEAPON_LABELS[subWeaponCategory] ?? subWeaponCategory) : subWeaponCategory}`);
     }
-    return parts.join(' · ');
-  }, [subWeaponAsPendant, rangedAsPendant, location, lockedOnly, statMode, mainWeaponCategory, mainWeaponEnhancedArtMode, mainWeaponEnhancedArts, subWeaponCategory, style]);
+    if (extras.fixedEffect) parts.push('优先 ' + extras.fixedEffect);
+    const baseCount = Object.keys(extras.bases ?? {}).length;
+    if (baseCount > 0) parts.push(`基底 ${baseCount} 部位`);
+    if (!subWeaponAsPendant && !rangedAsPendant) parts.push('全武器计词条');
+    else if (!subWeaponAsPendant) parts.push('副武器计词条');
+    else if (!rangedAsPendant) parts.push('远程计词条');
+    if (location === 'backpack') parts.push('仅背包');
+    if (lockedOnly) parts.push('仅已锁定');
+    if (preferredStars.some((name) => (extras.starMinimums?.[name] ?? 0) > 0)) parts.push('星号保底');
+    if (!extras.immediate && statMode === 'fit_current') parts.push('保留当前加点');
+    return parts.length ? parts.join(' · ') : '强化武技、基底偏好等';
+  }, [
+    subWeaponAsPendant, rangedAsPendant, location, lockedOnly, statMode,
+    mainWeaponEnhancedArts,
+    subWeaponCategory, style, extras.bases, extras.fixedEffect, extras.immediate, extras.starMinimums, preferredStars,
+  ]);
 
   const draftPresets = useMemo(() => {
     const gear = STYLE_EQUIP_SLOTS.map((s) => draftStyleSlots[s.key]).filter(
@@ -592,17 +723,28 @@ export function BuildSolverDialog({
   }, [draftStyleSlots, codexSets, activeDraft.attributes]);
 
   const topOwnedGrace = useMemo(
-    () => setOptions.find((o) => o.hint && Number.parseInt(o.hint, 10) >= 4),
+    () => setOptions.find((o) => o.owned >= 4),
     [setOptions],
   );
 
-  // Pin picker candidates
+  const slotRequest = useMemo(() => ({
+    ...currentConfig, pinnedSlots, attributes: activeDraft.attributes,
+    limits: poolReady ? pool.limits : undefined,
+  }), [currentConfig, pinnedSlots, activeDraft.attributes, pool, poolReady]);
+
+  // 主副武器限制可能不同。「全部」中选择时也只放入实际可用的槽位。
+  const pinSlotKeys = useCallback((item: InventoryItem) => {
+    if (item.rarity !== 5 && slotRequest.targets.some(t => t.requireEthereal && t.setName === itemActiveSetName(item))) {
+      return [];
+    }
+    return itemSlotKeys(item).filter(key => itemMatchesSlot(item, key, slotRequest.style, getItemStyle, slotRequest));
+  }, [slotRequest, getItemStyle]);
+
   const pinCandidates = useMemo(() => {
     if (!pickingPins) return [];
     const words = pinQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const matches = styleScopedItems.filter((it) => {
-      if (location === 'backpack' && it.kind !== 'scroll' && it.location !== 'backpack') return false;
-      const keys = itemSlotKeys(it);
+      const keys = pinSlotKeys(it);
       if (keys.length === 0) return false;
       if (pinSlotFilter !== 'all' && !keys.includes(pinSlotFilter)) return false;
       if (words.length > 0) {
@@ -632,7 +774,7 @@ export function BuildSolverDialog({
         b.level - a.level,
     );
     return matches;
-  }, [pickingPins, styleScopedItems, location, pinSlotFilter, pinQuery, pinnedSlots]);
+  }, [pickingPins, styleScopedItems, pinSlotKeys, pinSlotFilter, pinQuery, pinnedSlots]);
 
   useEffect(() => {
     setPinVisibleCount(PIN_PAGE_LIMIT);
@@ -661,7 +803,7 @@ export function BuildSolverDialog({
       }
       if (existingKey) delete next[existingKey];
 
-      const validKeys = itemSlotKeys(item);
+      const validKeys = pinSlotKeys(item);
       if (validKeys.length === 0) return prev;
       let targetKey: SolverSlotKey;
       if (preferredSlot && validKeys.includes(preferredSlot)) {
@@ -685,87 +827,117 @@ export function BuildSolverDialog({
     });
   };
 
-  // Solve BOTH priority lenses (ethereal-first & stars-first) in parallel
-  const dualResults = useMemo(() => {
-    if (!open || activeTargets.length === 0) return null;
+  const calculate = useCallback(() => {
+    const currentCores: SolverSolution['cores'] = {};
+    for (const key of ['yang_1','yang_2'] as const) {
+      const uid = activeDraft.soulCores[key];
+      const item = uid == null ? null : itemByUid.get(uid);
+      if (item?.kind === 'soul_core') currentCores[key] = item;
+    }
     const baseReq = {
-      style,
-      targets: activeTargets,
-      allowGraceTemper,
-      subWeaponAsPendant,
-      rangedAsPendant,
-      agility,
-      toughness,
-      allowToughnessTemper,
-      minRarity,
-      location,
-      lockedOnly,
-      statMode,
-      mainWeaponCategory,
-      subWeaponCategory,
-      mainWeaponEnhancedArtMode,
-      mainWeaponEnhancedArts,
-      pinnedSlots,
-      preferredStars,
-      attributes: activeDraft.attributes,
-      maxResults: 4,
+      ...slotRequest, currentCores, reserved, draftSlots: draftStyleSlots,
+      nodeBudget: budget, pointBudget: { level: budgetLevel, minimums }, maxResults:4,
     };
     const ethereal = solveBuild(items, { ...baseReq, priorityMode: 'ethereal' }, codexSets, getItemStyle);
     // Feasibility is identical across priority modes: skip second solve when infeasible or when both modes are equivalent
-    const equivalent = minRarity === 5 || preferredStars.length === 0;
+    // 绘卷独立于最低品质筛选，仍可能影响神宝总数。
+    const equivalent = preferredStars.length === 0 ||
+      (minRarity === 5 && items.every(it => it.kind !== 'scroll' || !it.scroll_unlocked || it.rarity === 5));
     const stars =
-      ethereal.solutions.length === 0 || equivalent
+      (!ethereal.truncated && ethereal.solutions.length === 0) || equivalent
         ? ethereal
         : solveBuild(items, { ...baseReq, priorityMode: 'stars' }, codexSets, getItemStyle);
     return {
       ethereal,
       stars,
-      totalMs: ethereal.elapsedMs + (stars === ethereal ? 0 : stars.elapsedMs),
+      equivalent,
       sameTop:
         ethereal.solutions.length > 0 &&
         stars.solutions.length > 0 &&
         ethereal.solutions[0].id === stars.solutions[0].id,
     };
-  }, [
-    open,
-    items,
-    style,
-    activeTargets,
-    allowGraceTemper,
-    subWeaponAsPendant,
-    rangedAsPendant,
-    agility,
-    toughness,
-    allowToughnessTemper,
-    minRarity,
-    location,
-    lockedOnly,
-    statMode,
-    mainWeaponCategory,
-    subWeaponCategory,
-    mainWeaponEnhancedArtMode,
-    mainWeaponEnhancedArts,
-    pinnedSlots,
-    preferredStars,
-    activeDraft.attributes,
-    codexSets,
-    getItemStyle,
-  ]);
+  }, [items, slotRequest, budget, activeDraft, itemByUid,
+    codexSets, getItemStyle, minRarity, preferredStars, reserved, draftStyleSlots, budgetLevel, minimums]);
 
-  const activeResult = dualResults ? dualResults[priorityTab] : null;
+  // 计算函数绑定本次完整输入，输入一变，旧结果立即失效。连续编辑只计算最后一次。
+  const [completed, setCompleted] = useState<{ calculate: typeof calculate; results: ReturnType<typeof calculate> }>();
+  const dualResults = completed?.calculate === calculate ? completed.results : null;
+  useEffect(() => {
+    if (!dualResults && completed) setCompleted(undefined);
+  }, [dualResults, completed]);
+  const calculating = open && solverMode === 'set' && activeTargets.length > 0 && !dualResults;
+  useEffect(() => {
+    if (!calculating || !poolReady || pickingPins) return;
+    const timer = window.setTimeout(() => setCompleted({ calculate, results: calculate() }), 80);
+    return () => window.clearTimeout(timer);
+  }, [calculating, calculate, poolReady, pickingPins]);
+
+  const activeResult = dualResults?.[priorityTab];
+  useEffect(() => {
+    if (!dualResults || activeResult?.solutions.length) return;
+    const other = priorityTab === 'ethereal' ? 'stars' : 'ethereal';
+    if (dualResults[other].solutions.length) setPriorityTab(other);
+  },[activeResult,dualResults,priorityTab]);
   const solutions = activeResult?.solutions ?? [];
-  const safePlanIdx = selectedPlanIdx < solutions.length ? selectedPlanIdx : 0;
+  const selectedIndex = solutions.findIndex(plan => plan.id === selectedPlanId);
+  const safePlanIdx = Math.max(0, selectedIndex);
   const activeSolution = solutions[safePlanIdx] ?? null;
+  const conflicts = activeSolution && SOLVER_SLOTS.filter(({key})=>{
+    const it = activeSolution.slots[key];
+    const plan = it && reserved?.get(draftItemKey(it));
+    return plan?.grace && plan.grace !== (activeSolution.temperPlans[key]?.to ?? it?.grace_name);
+  });
+  const pair = activeSolution?.cores;
+  const coreChanges = (['yang_1', 'yang_2'] as const).flatMap((key, i) => {
+    const next = pair?.[key];
+    if (!next || next.uid === activeDraft.soulCores[key]) return [];
+    const previous = itemByUid.get(activeDraft.soulCores[key] ?? -1);
+    return [`阳之座 ${i + 1}　${previous?.name ?? '空位'} → ${next.name}`];
+  });
+  const previewDraft = pair && extras.swapCores ? applyYangCores(activeDraft, {
+    yang_1:pair.yang_1?.uid, yang_2:pair.yang_2?.uid,
+  }, new Map(items.filter(i=>i.kind !== 'scroll').map(i=>[i.uid,i]))) : activeDraft;
+  const lost = activeDraft.shortcuts.flatMap((page,i)=>page.filter((name,j)=>name && !previewDraft.shortcuts[i][j]));
+  const moved = Object.keys(activeDraft.soulCores).filter(key=>key.startsWith('yin_') && !(key in previewDraft.soulCores));
+  const emptied = SOLVER_SLOTS.filter(({key})=>!activeSolution?.slots[key]);
+  const changed = SOLVER_SLOTS.filter(({key})=>solutions[0]?.slots[key] !== activeSolution?.slots[key]);
+  const findReadyButton = !extras.immediate && (
+    <Button
+      size="sm"
+      title="重新查找，只推荐沿用当前加点且无需洗恩宠、装备词条或绘卷的方案"
+      onClick={() => changeExtras({ immediate: true })}
+    >
+      查找免洗方案
+    </Button>
+  );
+  const partialSearch = activeResult?.truncated || activeResult?.alternativesTruncated;
+  const searchMore = partialSearch && budget < 4000000 &&
+    <Button size="sm" onClick={()=>setBudget(budget*2)}>继续深搜</Button>;
 
   useEffect(() => {
-    setSelectedPlanIdx(0);
     setExpandedSlot(null);
-  }, [dualResults, priorityTab]);
+    setComparing(false);
+    setConfirmUpdate(false);
+    setSelectionChanged(false);
+  }, [calculate, priorityTab]);
 
-  const updateTarget = (id: number, patch: Partial<TargetRow>) => {
+  useEffect(() => {
+    if (selectedPlanId && (!activeTargets.length || (activeResult && selectedIndex < 0))) {
+      setSelectionChanged(!!activeResult?.solutions.length);
+      setSelectedPlanId(null);
+    }
+  }, [selectedPlanId, activeTargets.length, activeResult, selectedIndex]);
+
+  const changePreferredStars = (next: string[]) => {
+    setPreferredStars(next);
+    const minimums = Object.entries(extras.starMinimums ?? {}).filter(([name]) => next.includes(name));
+    changeExtras({ starMinimums: Object.fromEntries(minimums) });
+  };
+
+  const updateTarget = (id: string, patch: Partial<SolverSetTarget>) => {
     markEdited();
-    setTargets((prev) =>
-      prev.map((row) => {
+    setTargets(
+      targets.map((row) => {
         if (row.id !== id) return row;
         const next = { ...row, ...patch };
         if (patch.setName !== undefined) {
@@ -783,12 +955,9 @@ export function BuildSolverDialog({
     );
   };
 
-  const removeTarget = (id: number) => {
-    markEdited();
-    setTargets((prev) => {
-      if (prev.length <= 1) return [makeTargetRow()];
-      return prev.filter((row) => row.id !== id);
-    });
+  const removeTarget = (id: string) => {
+    if (activeTargets.some(row => row.id === id)) markEdited();
+    setTargets(targets.length === 1 ? [makeTargetRow()] : targets.filter(row => row.id !== id));
   };
 
   const applyDraftPreset = () => {
@@ -800,16 +969,18 @@ export function BuildSolverDialog({
 
   const resetAll = () => {
     setSelectedTemplateId(null);
-    setShowSaveTemplate(false);
+    closeSaveTemplate();
     applyConfig({ ...DEFAULT_SOLVER_CONFIG, style });
     setPinnedSlots({});
-    setApplyAttrs(false);
     setPickingPins(false);
   };
 
   const handleDiagnosisAction = (action: DiagnosisAction) => {
     markEdited();
     switch (action.kind) {
+      case 'power': changeExtras({powerSkill:true}); break;
+      case 'cores': changeExtras({swapCores:true}); break;
+      case 'scroll': changeExtras({scrollTemper:true}); break;
       case 'enable_temper':
         setAllowGraceTemper(true);
         break;
@@ -823,7 +994,7 @@ export function BuildSolverDialog({
         setToughness('any');
         break;
       case 'relax_rarity':
-        setMinRarity((cur) => (cur >= 5 ? 4 : 0));
+        setMinRarity(0);
         break;
       case 'relax_stat':
         setStatMode('any');
@@ -834,72 +1005,122 @@ export function BuildSolverDialog({
       case 'relax_locked':
         setLockedOnly(false);
         break;
-      case 'clear_pins':
-        setPinnedSlots({});
+      case 'release_pin': {
+        const next = {...pinnedSlots};
+        delete next[action.slot];
+        setPinnedSlots(next);
         break;
-      case 'relax_weapons':
+      }
+      case 'relax_base': {
+        const entry = extras.bases?.[action.slot];
+        if (entry) changeExtras({bases: {...extras.bases, [action.slot]: {...entry, required: false}}});
+        break;
+      }
+      case 'relax_star':
+        changeExtras({starMinimums: {...extras.starMinimums, [action.name]: 0}});
+        break;
+      case 'relax_main':
         setMainWeaponCategory('all');
+        break;
+      case 'relax_sub':
         setSubWeaponCategory('all');
-        setMainWeaponEnhancedArtMode('any');
+        break;
+      case 'relax_art':
         setMainWeaponEnhancedArts([]);
         break;
     }
   };
 
-  const canAutoFillAttrs =
-    activeSolution != null &&
-    activeSolution.extraAttrPoints > 0 &&
-    (maxCharLevel == null || activeSolution.minLevelNeeded <= maxCharLevel);
+  const plannedStats = activeSolution?.remainingPoints != null ? activeSolution.neededAttributes : null;
+  const statChanges = plannedStats ? NIOH3_ATTRIBUTES.flatMap(({ key, name }) =>
+    plannedStats[key] === activeDraft.attributes[key] ? [] : [`${name} ${activeDraft.attributes[key]}→${plannedStats[key]}`]) : [];
+  const otherStyle = style === 'samurai' ? 'ninja' : 'samurai';
+  const otherScrollKey = otherStyle === 'ninja' ? activeDraft.ninjaScrollKey : activeDraft.samuraiScrollKey;
+  const otherGear = Object.values(activeDraft[otherStyle]).map(uid => uid != null ? itemByUid.get(uid) : undefined);
+  if (otherScrollKey) otherGear.push(scrollByKey.get(otherScrollKey));
+  const affected = plannedStats ? otherGear.flatMap(item => {
+    return item && !getUnmetStatReqs(item, activeDraft.attributes).length && getUnmetStatReqs(item, plannedStats).length
+      ? [item.name] : [];
+  }) : [];
+  const otherWarning = affected.length
+    ? `${otherStyle === 'ninja' ? '忍者' : '武士'}的${affected.join('、')}将不满足属性要求。` : '';
 
   const selectedSetNames = new Set(targets.map((t) => t.setName).filter(Boolean));
   const styleLabel = style === 'samurai' ? '武士' : '忍者';
+  const updateStyle = solverMode === 'stat_cap' ? statCapSelection.style : style;
+  const canApply = solverMode === 'stat_cap'
+    ? !!statCapSelection.build && !!onApplyStatCap
+    : !!activeSolution && !pickingPins;
+  const requestUpdate = () => {
+    const hasGear = Object.keys(activeDraft[updateStyle]).length || Object.keys(activeDraft.soulCores).length ||
+      activeDraft[updateStyle === 'samurai' ? 'samuraiScrollKey' : 'ninjaScrollKey'];
+    if (hasGear || (solverMode === 'set' && statChanges.length)) setConfirmUpdate(true);
+    else applyResult('update');
+  };
+  const applyResult = (action: SolverAction) => {
+    if (!canApply) return;
+    if (solverMode === 'stat_cap') {
+      const {build, style: targetStyle, recommendedGuardianSpiritId} = statCapSelection;
+      if (!build || !onApplyStatCap) return;
+      const plan = statMaterials((targetStyle === 'samurai' ? '武士' : '忍者') + ' · ' + primaryStat, build, primaryStat, items);
+      onApplyStatCap(targetStyle, build, plan, action, primaryStat, recommendedGuardianSpiritId);
+    } else {
+      if (!activeSolution || pickingPins) return;
+      const name = [styleLabel, agility !== 'any' && agility+'敏', toughness !== 'any' && toughness+'韧',
+        activeTargets.map(t=>shortGrace(t.setName)).join('+'),activeSolution.label].filter(Boolean).join(' · ');
+      onApply(style, activeSolution, materialPlan(name,activeSolution), action);
+    }
+    if (action !== 'compare') onClose();
+  };
   const etherealTop = dualResults?.ethereal.solutions[0];
   const starsTop = dualResults?.stars.solutions[0];
+  const priorityBadge = (top: typeof etherealTop) =>
+    top && `神宝${top.etherealCount}${preferredStars.length ? ' · ★' + top.preferredStarTotal : ''}`;
+  const otherTop = dualResults?.sameTop ? undefined : priorityTab === 'ethereal' ? starsTop : etherealTop;
+  const selectPlan = (index: number) => {
+    setSelectionChanged(false);
+    setSelectedPlanId(index > 0 ? solutions[index].id : null);
+    setExpandedSlot(null);
+    setComparing(false);
+  };
 
   return (
     <>
-      <Dialog ref={dialogRef} onDismiss={onClose} className="panel build-solver" aria-labelledby="bs-title">
+      <Dialog open={open} hideCloseButton onClose={onClose} className="panel build-solver" ariaLabel="智能配装">
         <div className="bs-head">
           <div className="bs-head-left">
             <h2 id="bs-title">
               <Sparkles size={16} style={{ verticalAlign: -2, marginRight: 6, color: 'var(--accent)' }} />
               {solverMode === 'stat_cap' ? '极限属性配装' : '智能配装求解'}
             </h2>
-            <small>
-              {solverMode === 'stat_cap'
+            <small role="status" className={artNotice ? 'bs-art-notice' : undefined}>
+              {artNotice || (solverMode === 'stat_cap'
                 ? '支持 1～3 项属性自由组合或设保底；对照全游理论天花板与当前库存极限。'
-                : '从库存自动计算「神宝优先」与「星号优先」两套视角配装；应用后仅更新当前草稿，不修改存档。'}
+                : '从背包和仓库寻找搭配。应用后仅更新本地方案，不修改存档。')}
             </small>
           </div>
           <div className="bs-head-right">
-            <div className="segmented" role="tablist" aria-label="求解模式">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={solverMode === 'set'}
-                aria-pressed={solverMode === 'set'}
-                onClick={() => setSolverMode('set')}
-              >
-                按套装配装
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={solverMode === 'stat_cap'}
-                aria-pressed={solverMode === 'stat_cap'}
-                onClick={() => setSolverMode('stat_cap')}
-              >
-                极限属性配装
-              </button>
-            </div>
-            <button type="button" className="quiet sm" aria-label="关闭智能配装" onClick={onClose}>
+            <Tabs
+              size="sm"
+              ariaLabel="求解模式"
+              value={solverMode}
+              onChange={mode => { setArtNotice(''); setSolverMode(mode); }}
+              items={[
+                { value: 'set', label: '按套装配装' },
+                { value: 'stat_cap', label: '极限属性配装' },
+              ]}
+            />
+            <Button size="sm" variant="ghost" aria-label="关闭智能配装" onClick={onClose}>
               <X size={16} />
-            </button>
+            </Button>
           </div>
         </div>
 
-        {solverMode === 'stat_cap' ? (
+        <Activity mode={open && solverMode === 'stat_cap' ? 'visible' : 'hidden'}>
           <StatCapPanel
+            onArtNotice={setArtNotice}
+            onPrimaryStat={setPrimaryStat}
+            powerSkill={!!extras.powerSkill} clanToughness={extras.clanToughness ?? 0} onExtras={changeExtras}
             style={style}
             onStyleChange={handleStyleChange}
             items={items}
@@ -910,42 +1131,36 @@ export function BuildSolverDialog({
             canPlanScroll={canPlanScroll}
             onActiveBuildChange={handleStatCapSelectionChange}
           />
-        ) : (
+        </Activity>
+        {solverMode === 'set' && (
         <div className="bs-body">
           {/* Left Rail: Slimmed Core Controls + Templates + Collapsible Advanced */}
           <div className="bs-config">
             {/* Style + Save Template + Reset */}
             <div className="bs-section">
               <div className="bs-section-head">
-                <div className="segmented" role="group" aria-label="配装风格">
-                  <button
-                    type="button"
-                    aria-pressed={style === 'samurai'}
-                    onClick={() => handleStyleChange('samurai')}
-                  >
-                    武士
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={style === 'ninja'}
-                    onClick={() => handleStyleChange('ninja')}
-                  >
-                    忍者
-                  </button>
-                </div>
+                <SegmentedControl
+                  size="sm"
+                  ariaLabel="配装风格"
+                  value={style}
+                  onChange={handleStyleChange}
+                  options={[
+                    { value: 'samurai', label: '武士' },
+                    { value: 'ninja', label: '忍者' },
+                  ]}
+                />
                 <div className="bs-inline-actions">
-                  <button
-                    type="button"
-                    className="sm"
+                  <Button
+                    size="sm"
                     disabled={activeTargets.length === 0}
                     title="将当前目标套装、星号优先级与约束存为跨存档复用模板"
                     onClick={openSaveTemplate}
                   >
                     存为模板
-                  </button>
-                  <button type="button" className="quiet sm" title="恢复默认条件" onClick={resetAll}>
+                  </Button>
+                  <Button size="sm" variant="ghost" title="恢复默认条件" onClick={resetAll}>
                     <RotateCcw size={12} />
-                  </button>
+                  </Button>
                 </div>
               </div>
             </div>
@@ -968,36 +1183,39 @@ export function BuildSolverDialog({
                     }}
                   />
                 )}
-                <label className="field">
-                  <span>模板名称（{styleLabel}）</span>
-                  <input
+                <label className="air-field">
+                  <span className="air-field__label">模板名称（{styleLabel}）</span>
+                  <Input
+                    size="sm"
                     type="text"
                     autoFocus
                     placeholder="如：稻7百万石5东国2"
                     value={saveTplName}
-                    onChange={(e) => setSaveTplName(e.target.value)}
-                    onKeyDown={(e) => {
+                    onChange={e => setSaveTplName(e.target.value)}
+                    onKeyDown={e => {
                       if (e.key === 'Enter') handleSaveTemplate();
-                      if (e.key === 'Escape') setShowSaveTemplate(false);
+                      if (e.key === 'Escape') closeSaveTemplate();
                     }}
                   />
                 </label>
-                <small>{describeSolverConfig(currentConfig)}（不含具体必带装备）</small>
+                <small>{describeSolverConfig(currentConfig)}（不含必带装备和角色加成）</small>
                 <div className="bs-save-tpl-actions">
-                  <button type="button" className="sm quiet" onClick={() => setShowSaveTemplate(false)}>
+                  <Button size="sm" variant="ghost" onClick={closeSaveTemplate}>
                     取消
-                  </button>
-                  <button
-                    type="button"
-                    className="sm primary"
-                    disabled={!saveTplName.trim()}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={!saveTplName.trim() || !activeTargets.length}
                     onClick={handleSaveTemplate}
                   >
                     {saveTargetId ? '确认覆盖' : '保存模板'}
-                  </button>
+                  </Button>
                 </div>
               </div>
             )}
+
+            {templateError && <small className="danger-box" role="alert">{templateError}</small>}
 
             {/* Collapsible Templates List */}
             {styleTemplates.length > 0 && (
@@ -1015,47 +1233,47 @@ export function BuildSolverDialog({
                       data-selected={checked || undefined}
                       title={describeSolverConfig(tpl.config)}
                     >
-                      <label className="template-option">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => handleSelectTemplate(tpl)}
-                        />
-                        <span>{tpl.name}</span>
-                      </label>
-                      <button
-                        type="button"
-                        className="quiet danger-quiet sm"
+                      <Checkbox
+                        size="sm"
+                        checked={checked}
+                        onChange={() => handleSelectTemplate(tpl)}
+                        label={tpl.name}
+                      />
+                      <Button
+                        iconOnly
+                        size="xs"
+                        variant="danger-ghost"
                         onClick={() => handleDeleteTemplate(tpl.id)}
                         aria-label={`删除配装模板 ${tpl.name}`}
                       >
                         <Trash2 size={13} />
-                      </button>
+                      </Button>
                     </div>
                   );
                 })}
               </details>
             )}
 
-            {/* Target Sets */}
-            <div className="bs-section">
+            {/* 重置或整组回填目标时，同时清空旧行和下拉框的内部状态。 */}
+            <div className="bs-section" key={targets[0]?.id}>
               <div className="bs-section-head">
                 <span className="bs-section-title">目标恩宠 / 套装（{activeTargets.length}/{MAX_TARGETS}）</span>
                 <div className="bs-inline-actions">
                   {activeTargets.length > 0 && (
-                    <span className="bs-slot-budget" data-over={slotBudget.over ? 'true' : undefined}>
-                      {slotBudget.need}/11槽
+                    <span className="bs-slot-budget" data-over={slotBudget.over ? 'true' : undefined}
+                      title={hasAnyMinusOne ? '按库存有减件效果估算，实际需装备该物品' : '按未减件估算'}>
+                      {slotBudget.need}/{SOLVER_SLOTS.length}槽
                     </span>
                   )}
                   {draftPresets.length > 0 && (
-                    <button
-                      type="button"
-                      className="quiet sm"
-                      title="将当前草稿已激活的套装与件数填入目标"
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      title="将本地方案已激活的套装与件数填入目标"
                       onClick={applyDraftPreset}
                     >
-                      按草稿填入
-                    </button>
+                      按方案填入
+                    </Button>
                   )}
                 </div>
               </div>
@@ -1072,75 +1290,57 @@ export function BuildSolverDialog({
                 return (
                   <div key={row.id} className="bs-target-card">
                     <div className="bs-target-row">
-                      <Select
+                      <AirSelect
+                        size="sm"
                         label={`目标套装 ${idx + 1}`}
-                        value={row.setName || undefined}
+                        placeholder="请选择"
+                        value={row.setName}
                         options={rowSetOptions}
                         searchable
-                        placeholder="选择恩宠或套装…"
-                        searchPlaceholder="搜索恩宠或套装名…"
+                        searchPlaceholder="搜索名称…"
                         onChange={(val) => updateTarget(row.id, { setName: val })}
                       />
-                      <Select
+                      <AirSelect
+                        size="sm"
                         label={`目标件数 ${idx + 1}`}
                         value={row.targetPieces}
                         options={tierOpts}
                         disabled={!row.setName}
                         onChange={(val) => updateTarget(row.id, { targetPieces: val })}
                       />
-                      <button
-                        type="button"
-                        className="quiet danger-quiet sm bs-target-remove"
+                      <Button
+                        size="xs"
+                        variant="danger-ghost"
+                        iconOnly
+                        className="bs-target-remove"
                         aria-label={targets.length > 1 ? '移除该目标' : '清空该目标'}
                         title={targets.length > 1 ? '移除该目标' : '清空'}
                         disabled={targets.length === 1 && !row.setName}
                         onClick={() => removeTarget(row.id)}
                       >
                         <X size={13} />
-                      </button>
+                      </Button>
                     </div>
 
                     {canRequireEthereal && (
-                      <label className="bs-check bs-ethereal-check">
-                        <input
-                          type="checkbox"
-                          checked={row.requireEthereal}
-                          onChange={(e) => updateTarget(row.id, { requireEthereal: e.target.checked })}
-                        />
-                        <span>要求全神宝（激活「{extra?.name}」）</span>
-                      </label>
+                      <Checkbox
+                        size="sm"
+                        checked={row.requireEthereal}
+                        onChange={checked => updateTarget(row.id, { requireEthereal: checked })}
+                        label={<span className="bs-ethereal-check">要求全神宝（激活「{extra?.name}」）</span>}
+                      />
                     )}
                   </div>
                 );
               })}
 
-              <div className="bs-target-foot">
-                {targets.length < MAX_TARGETS ? (
-                  <button
-                    type="button"
-                    className="quiet sm"
-                    onClick={() => setTargets((prev) => [...prev, makeTargetRow()])}
-                  >
+              {targets.length < MAX_TARGETS && (
+                <div className="bs-target-foot">
+                  <Button size="sm" variant="ghost" onClick={() => setTargets([...targets, makeTargetRow()])}>
                     <Plus size={13} /> 添加目标
-                  </button>
-                ) : (
-                  <span />
-                )}
-                <label
-                  className="bs-check"
-                  title="武器/防具上的 32 种常规恩宠可按星号与品质择优改洗；饰品、绘卷、固定套装及修罗 21+ 恩宠始终仅用原件"
-                >
-                  <input
-                    type="checkbox"
-                    checked={allowGraceTemper}
-                    onChange={(e) => {
-                      markEdited();
-                      setAllowGraceTemper(e.target.checked);
-                    }}
-                  />
-                  <span>允许洗恩宠</span>
-                </label>
-              </div>
+                  </Button>
+                </div>
+              )}
             </div>
 
             {/* Core Constraints */}
@@ -1173,19 +1373,49 @@ export function BuildSolverDialog({
                     setMinRarity(v);
                   }}
                 />
+                <Select
+                  label="主武器类型"
+                  value={mainWeaponCategory}
+                  options={weaponOptions}
+                  onChange={(v) => {
+                    markEdited();
+                    setMainWeaponCategory(v);
+                    const nextOpts = buildEnhancedArtOptions(
+                      items.filter((it) => it.kind === 'melee_weapon' && matchesStyle(getItemStyle(it), style)),
+                      codex?.enhanced_martial_arts,
+                      { style, weaponCategory: v },
+                    );
+                    setMainWeaponEnhancedArts(pruneEnhancedArts(mainWeaponEnhancedArts, nextOpts));
+                  }}
+                />
               </div>
-              {toughness !== 'any' && (
-                <label className="bs-check-row" style={{ marginTop: 8 }}>
-                  <input
-                    type="checkbox"
-                    checked={allowToughnessTemper}
-                    onChange={(e) => {
-                      markEdited();
-                      setAllowToughnessTemper(e.target.checked);
-                    }}
-                  />
-                  <span>计入防具洗坚忍度（头/胸/手/足 +8，腿甲 +11）</span>
-                </label>
+              {!extras.immediate && (
+                <div className="bs-inline-checks">
+                  <span title="武器/防具上的 32 种常规恩宠可按星号与品质择优改洗；饰品、绘卷、固定套装及修罗 21+ 恩宠始终仅用原件">
+                    <Checkbox
+                      size="sm"
+                      checked={allowGraceTemper}
+                      onChange={checked => {
+                        markEdited();
+                        setAllowGraceTemper(checked);
+                      }}
+                      label="允许洗常规恩宠"
+                    />
+                  </span>
+                  {toughness !== 'any' && (
+                    <span title="防具可洗坚忍度：头/胸/手/足 +8，腿甲 +11">
+                      <Checkbox
+                        size="sm"
+                        checked={allowToughnessTemper}
+                        onChange={checked => {
+                          markEdited();
+                          setAllowToughnessTemper(checked);
+                        }}
+                        label="防具洗坚忍度 (+8/+11)"
+                      />
+                    </span>
+                  )}
+                </div>
               )}
             </div>
 
@@ -1198,31 +1428,27 @@ export function BuildSolverDialog({
                 </span>
                 <div className="bs-inline-actions">
                   {draftFilledCount > 0 && (
-                    <button
-                      type="button"
-                      className="quiet sm"
-                      title="把当前草稿已选的装备与绘卷全部设为必带"
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      title="把本地方案已选的装备与绘卷全部设为必带"
                       onClick={() => setPinnedSlots({ ...draftStyleSlots })}
                     >
-                      导入草稿
-                    </button>
+                      导入方案
+                    </Button>
                   )}
                   {pinnedEntries.length > 0 && (
-                    <button
-                      type="button"
-                      className="quiet danger-quiet sm"
-                      onClick={() => setPinnedSlots({})}
-                    >
+                    <Button size="sm" variant="danger-soft" onClick={() => setPinnedSlots({})}>
                       清空
-                    </button>
+                    </Button>
                   )}
-                  <button
-                    type="button"
-                    className={pickingPins ? 'primary sm' : 'sm'}
-                    onClick={() => setPickingPins((v) => !v)}
+                  <Button
+                    size="sm"
+                    variant={pickingPins ? 'primary' : 'secondary'}
+                    onClick={() => setPickingPins(v => !v)}
                   >
                     {pickingPins ? '完成选择' : '+ 选必带'}
-                  </button>
+                  </Button>
                 </div>
               </div>
 
@@ -1233,19 +1459,20 @@ export function BuildSolverDialog({
                       <span className="bs-pin-row-slot">{label}</span>
                       <span
                         className={`bs-pin-row-name r-text-${Math.min(5, item.rarity)}`}
-                        title={`${item.name} Lv.${item.level}${item.plus_value > 0 ? ` (+${item.plus_value})` : ''}${allowGraceTemper && isTemperableGracePiece(item) ? ' · 可按需洗恩宠' : ''}`}
+                        title={`${item.name} Lv.${item.level}${item.plus_value > 0 ? ` (+${item.plus_value})` : ''}${!extras.immediate && allowGraceTemper && isTemperableGracePiece(item) ? ' · 可按需洗恩宠' : ''}`}
                       >
                         {item.name}
                       </span>
-                      <button
-                        type="button"
-                        className="quiet danger-quiet sm"
+                      <Button
+                        size="xs"
+                        variant="danger-ghost"
+                        iconOnly
                         aria-label={`取消固定 ${label}`}
                         title="取消固定"
                         onClick={() => unpinSlot(key)}
                       >
                         <X size={12} />
-                      </button>
+                      </Button>
                     </div>
                   ))}
                 </div>
@@ -1258,102 +1485,94 @@ export function BuildSolverDialog({
                 label="偏好星号词条"
                 logicHint="可拖拽调序"
                 selected={preferredStars}
-                onSelectedChange={(next) => {
-                  markEdited();
-                  setPreferredStars(next);
-                }}
+                onSelectedChange={changePreferredStars}
                 options={starOptions}
-                placeholder="可选：优先保留带这些星号的装备…"
+                placeholder="搜索星号词条…"
                 emptyLabel="当前库存无匹配星号词条"
               />
               <StarPriorityList
                 items={preferredStars}
-                onChange={(next) => {
-                  markEdited();
-                  setPreferredStars(next);
-                }}
+                onChange={changePreferredStars}
                 ariaLabel="星号词条优先级顺序"
               />
             </div>
 
-            {/* Collapsible Secondary Constraints */}
+            {/* Collapsible 1: Character Bonuses & Forge Details */}
             <details className="quiet-details bs-more-constraints">
               <summary>
-                <span>更多约束</span>
-                <span className="bs-more-summary" title={moreConstraintsSummary}>
-                  {moreConstraintsSummary}
+                <span>{extras.immediate ? '角色加成' : '角色加成与加工细项'}</span>
+                <span className="bs-more-summary" title={bonusesSummary}>
+                  {bonusesSummary}
                 </span>
                 <ChevronDown size={14} className="disclosure-chevron" aria-hidden="true" />
               </summary>
               <div className="bs-more-body">
-                <label className="bs-check" title="副武器不切换上场时词条不生效，勾选后副武器仅用于凑恩宠/套装，不参与星号词条打分">
-                  <input
-                    type="checkbox"
-                    checked={subWeaponAsPendant}
-                    onChange={(e) => {
-                      markEdited();
-                      setSubWeaponAsPendant(e.target.checked);
-                    }}
+                <Checkbox
+                  size="sm"
+                  checked={!!extras.powerSkill}
+                  onChange={checked => changeExtras({ powerSkill: checked })}
+                  label="已装备刚力之法（负重上限 +10%）"
+                />
+                <label className="bs-inline-number">
+                  <span>武家坚忍度（上杉）</span>
+                  <Input
+                    size="sm"
+                    type="number"
+                    min="0"
+                    max="99"
+                    value={extras.clanToughness || ''}
+                    placeholder="0"
+                    onChange={e => changeExtras({ clanToughness: Math.min(99, Math.max(0, Math.floor(+e.target.value))) })}
                   />
-                  <span>副武器仅作挂件（不计词条偏好）</span>
                 </label>
-                <label className="bs-check" title="勾选后远程武器仅用于凑恩宠/套装，不参与星号词条打分">
-                  <input
-                    type="checkbox"
-                    checked={rangedAsPendant}
-                    onChange={(e) => {
-                      markEdited();
-                      setRangedAsPendant(e.target.checked);
-                    }}
+                <Checkbox
+                  size="sm"
+                  checked={!!extras.swapCores}
+                  onChange={checked => changeExtras({ swapCores: checked })}
+                  label="允许换阳魂核补坚忍度（按咒要求）"
+                />
+                <small>已装备的阳魂核满足咒要求就会计入。{!extras.immediate && toughness !== 'any' && '按已勾选项依次考虑防具加工、换阳魂核、洗绘卷。'}</small>
+                {!extras.immediate && (
+                  <Checkbox
+                    size="sm"
+                    checked={!!extras.scrollTemper}
+                    onChange={checked => changeExtras({ scrollTemper: checked })}
+                    label="允许洗绘卷（刚之深奥、坚忍度）"
                   />
-                  <span>远程武器仅作挂件（不计词条偏好）</span>
-                </label>
-                <label className="bs-check">
-                  <input
-                    type="checkbox"
-                    checked={lockedOnly}
-                    onChange={(e) => {
-                      markEdited();
-                      setLockedOnly(e.target.checked);
-                    }}
-                  />
-                  <span>仅用已锁定装备</span>
-                </label>
+                )}
+                {!extras.immediate && extras.scrollTemper && (
+                  <small>保留已有的刚之深奥，其他可洗深奥可能被替换。</small>
+                )}
+                <small>AA 档需刚 ≥150 和刚之深奥。技能与武家按手动填写计入。</small>
+              </div>
+            </details>
 
+            {/* Collapsible 2: Advanced Filters (Weapons, Armor Bases, Pendants, Scope, Star Minimums) */}
+            <details className="quiet-details bs-more-constraints">
+              <summary>
+                <span>进阶筛选</span>
+                <span
+                  className="bs-more-summary"
+                  title={autoAllocate
+                    ? `${moreConstraintsSummary} · 按 Lv.${budgetLevel} 自动加点`
+                    : moreConstraintsSummary}
+                >
+                  {moreConstraintsSummary}
+                  {autoAllocate && ' · 自动加点'}
+                </span>
+                <ChevronDown size={14} className="disclosure-chevron" aria-hidden="true" />
+              </summary>
+              <div className="bs-more-body">
+                <SolverArtSelect
+                  selected={mainWeaponEnhancedArts}
+                  options={mainWeaponEnhancedArtOptions}
+                  onChange={next => {
+                    markEdited();
+                    setArtNotice('');
+                    setMainWeaponEnhancedArts(next);
+                  }}
+                />
                 <div className="bs-constraints-grid">
-                  <Select
-                    label="物品范围"
-                    value={location}
-                    options={LOCATION_OPTIONS}
-                    onChange={(v) => {
-                      markEdited();
-                      setLocation(v);
-                    }}
-                  />
-                  <Select
-                    label="属性门槛"
-                    value={statMode}
-                    options={STAT_MODE_OPTIONS}
-                    onChange={(v) => {
-                      markEdited();
-                      setStatMode(v);
-                    }}
-                  />
-                  <Select
-                    label="主武器类型"
-                    value={mainWeaponCategory}
-                    options={weaponOptions}
-                    onChange={(v) => {
-                      markEdited();
-                      setMainWeaponCategory(v);
-                      const nextOpts = buildEnhancedArtOptions(
-                        items.filter((it) => it.kind === 'melee_weapon' && matchesStyle(getItemStyle(it), style)),
-                        codex?.enhanced_martial_arts,
-                        { style, weaponCategory: v },
-                      );
-                      setMainWeaponEnhancedArts((prev) => pruneEnhancedArts(prev, nextOpts));
-                    }}
-                  />
                   <Select
                     label="副武器类型"
                     value={subWeaponCategory}
@@ -1363,46 +1582,233 @@ export function BuildSolverDialog({
                       setSubWeaponCategory(v);
                     }}
                   />
-                </div>
-                <div style={{ display: 'grid', gap: '0.45rem', marginTop: '0.45rem' }}>
-                  <EnhancedArtSelect
-                    label="主武器强化武技"
-                    value={mainWeaponEnhancedArtMode}
+                  <Select
+                    label="物品范围"
+                    value={location}
+                    options={LOCATION_OPTIONS}
                     onChange={(v) => {
                       markEdited();
-                      setMainWeaponEnhancedArtMode(v);
-                      if (v === 'none') setMainWeaponEnhancedArts([]);
+                      setLocation(v);
                     }}
                   />
-                  {mainWeaponEnhancedArtMode !== 'none' && (
-                    <MultiSelectCombobox
-                      label="指定主武器强化武技"
-                      options={mainWeaponEnhancedArtOptions}
-                      selected={mainWeaponEnhancedArts}
-                      placeholder="搜索神宝强化武技（可多选）…"
-                      emptyLabel="当前武器无匹配强化武技"
-                      onSelectedChange={(v) => {
-                        markEdited();
-                        setMainWeaponEnhancedArts(v);
-                      }}
-                    />
-                  )}
                 </div>
+                {!extras.immediate && (
+                  <Checkbox
+                    size="sm"
+                    checked={statMode === 'fit_current'}
+                    label="保留当前加点"
+                    onChange={checked => {
+                      markEdited();
+                      setStatMode(checked ? 'fit_current' : 'any');
+                    }}
+                  />
+                )}
+                <span title="副武器不切换上场时词条不生效，勾选后副武器仅用于凑恩宠/套装，不参与星号词条打分">
+                  <Checkbox
+                    size="sm"
+                    checked={subWeaponAsPendant}
+                    onChange={checked => {
+                      markEdited();
+                      setSubWeaponAsPendant(checked);
+                    }}
+                    label="副武器仅作挂件（不计词条偏好）"
+                  />
+                </span>
+                <span title="勾选后远程武器仅用于凑恩宠/套装，不参与星号词条打分">
+                  <Checkbox
+                    size="sm"
+                    checked={rangedAsPendant}
+                    onChange={checked => {
+                      markEdited();
+                      setRangedAsPendant(checked);
+                    }}
+                    label="远程武器仅作挂件（不计词条偏好）"
+                  />
+                </span>
+                <Checkbox
+                  size="sm"
+                  checked={lockedOnly}
+                  onChange={checked => {
+                    markEdited();
+                    setLockedOnly(checked);
+                  }}
+                  label="仅用已锁定装备"
+                />
+
+                <div className="bs-subdivider" />
+
+                {/* On-demand Armor Bases */}
+                <div className="bs-subblock">
+                  <div className="bs-section-head">
+                    <span className="bs-subblock-title">防具基底偏好</span>
+                    {(extras.fixedEffect || Object.keys(extras.bases ?? {}).length > 0) && (
+                      <Button
+                        size="sm"
+                        variant="danger-soft"
+                        onClick={() => {
+                          setActiveBaseSlots([]);
+                          changeExtras({ bases: {}, fixedEffect: undefined });
+                        }}
+                      >
+                        清空
+                      </Button>
+                    )}
+                  </div>
+                  <div className="bs-constraints-grid">
+                    <Select label="优先固有词条（不强制）" value={extras.fixedEffect ?? ''}
+                      options={fixedOptions} onChange={(name: string) => changeExtras({fixedEffect: name || undefined})} />
+                    {families.length > 0 && (
+                      <Select
+                        label="整套填入系列"
+                        value=""
+                        placeholder="选择系列"
+                        options={families.map((value) => ({ value, label: value }))}
+                        onChange={(family: string) => {
+                          const bases: SolverExtras['bases'] = {};
+                          const keys: string[] = [];
+                          for (const slot of armorBases) {
+                            const ids = slot.options.filter((o) => o.family === family).map((o) => Number(o.value));
+                            if (ids.length) {
+                              bases[slot.key] = { ids, required: false };
+                              keys.push(slot.key);
+                            }
+                          }
+                          setActiveBaseSlots(keys);
+                          changeExtras({ bases });
+                        }}
+                      />
+                    )}
+                    {(() => {
+                      const shownSet = new Set([...activeBaseSlots, ...Object.keys(extras.bases ?? {})]);
+                      const remaining = armorBases.filter((s) => !shownSet.has(s.key));
+                      if (remaining.length === 0) return null;
+                      return (
+                        <Select
+                          label="按部位添加"
+                          value=""
+                          placeholder="选择部位"
+                          options={remaining.map((s) => ({ value: s.key, label: s.label }))}
+                          onChange={(slotKey: string) => {
+                            if (slotKey) setActiveBaseSlots((prev) => (prev.includes(slotKey) ? prev : [...prev, slotKey]));
+                          }}
+                        />
+                      );
+                    })()}
+                  </div>
+                  {armorBases
+                    .filter((s) => activeBaseSlots.includes(s.key) || Boolean(extras.bases?.[s.key]))
+                    .map(({ key, label, options }) => {
+                      const entry = extras.bases?.[key];
+                      const setBase = (ids: number[], required: boolean) => {
+                        const bases = { ...extras.bases };
+                        if (ids.length) bases[key] = { ids, required };
+                        else delete bases[key];
+                        changeExtras({ bases });
+                      };
+                      return (
+                        <div key={key} className="bs-base-slot-card">
+                          <div className="bs-section-head">
+                            <span className="bs-subblock-title">{label}</span>
+                            <div className="bs-inline-actions">
+                              {entry && (
+                                <SegmentedControl
+                                  size="sm"
+                                  ariaLabel={`${label}基底选择方式`}
+                                  value={entry.required ? 'only' : 'prefer'}
+                                  onChange={value => {
+                                    if ((value === 'only') !== entry.required) setBase(entry.ids, value === 'only');
+                                  }}
+                                  options={[
+                                    {
+                                      value: 'prefer',
+                                      label: <span title="优先使用所选基底，也可以使用其他基底">优先选择</span>,
+                                    },
+                                    { value: 'only', label: <span title="该部位必须使用所选基底中的一种">仅限所选</span> },
+                                  ]}
+                                />
+                              )}
+                              <Button
+                                size="xs"
+                                variant="danger-ghost"
+                                iconOnly
+                                aria-label={`移除 ${label} 基底限定`}
+                                onClick={() => {
+                                  setActiveBaseSlots(prev => prev.filter(k => k !== key));
+                                  setBase([], false);
+                                }}
+                              >
+                                <X size={12} />
+                              </Button>
+                            </div>
+                          </div>
+                          <MultiSelectCombobox
+                            hintPosition="below"
+                            missingLabel="暂无此基底"
+                            options={options}
+                            selected={entry?.ids.map(String) ?? []}
+                            onSelectedChange={(ids) => setBase(ids.map(Number), !!entry?.required)}
+                            placeholder={`选择${label}基底…`}
+                            emptyLabel="无对应库存"
+                          />
+                        </div>
+                      );
+                    })}
+                </div>
+
+                {/* Star minimums (only when preferred stars selected) */}
+                {preferredStars.length > 0 && (
+                  <>
+                    <div className="bs-subdivider" />
+                    <div className="bs-subblock">
+                      <span className="bs-subblock-title">星号最低命中次数（0 为仅偏好）</span>
+                      {preferredStars.map((name) => (
+                        <label key={name} className="bs-inline-number">
+                          <span className="bs-inline-number-name" title={name}>{name}</span>
+                          <Input
+                            size="sm"
+                            type="number"
+                            min="0"
+                            max="11"
+                            placeholder="0"
+                            value={extras.starMinimums?.[name] || ''}
+                            onChange={e =>
+                              changeExtras({
+                                starMinimums: {
+                                  ...extras.starMinimums,
+                                  [name]: Math.min(11, Math.max(0, Math.trunc(+e.target.value))),
+                                },
+                              })
+                            }
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
             </details>
           </div>
 
           {/* Right Pane: Pin Picker OR Dual-Priority Solutions / Diagnostics */}
-          <div className="bs-results">
+          <div className="bs-results" aria-busy={calculating && !pickingPins}>
+            {extras.immediate && (
+              <div className="bs-section-head">
+                <strong>免洗方案</strong>
+                <small>所有方案均沿用当前加点，不洗恩宠、装备词条或绘卷</small>
+                <Button size="sm" onClick={() => changeExtras({ immediate: false })}>
+                  <ArrowLeft size={13} /> 返回加工规划
+                </Button>
+              </div>
+            )}
             {pickingPins ? (
               <>
                 <div className="bs-section-head">
                   <span className="bs-section-title">
                     选择必带装备（{styleLabel} · 已固定 {pinnedEntries.length} 件）
                   </span>
-                  <button type="button" className="primary sm" onClick={() => setPickingPins(false)}>
+                  <Button size="sm" variant="primary" onClick={() => setPickingPins(false)}>
                     <ArrowLeft size={13} /> 完成并返回求解
-                  </button>
+                  </Button>
                 </div>
 
                 <div className="bs-pin-slot-tabs" role="group" aria-label="按槽位筛选必带装备">
@@ -1429,23 +1835,14 @@ export function BuildSolverDialog({
                 </div>
 
                 <div className="bs-pin-picker-bar">
-                  <div style={{ position: 'relative', flex: 1, minWidth: '12rem', display: 'flex' }}>
-                    <Search
-                      size={14}
-                      style={{
-                        position: 'absolute',
-                        left: 10,
-                        top: '50%',
-                        transform: 'translateY(-50%)',
-                        color: 'var(--muted)',
-                        pointerEvents: 'none',
-                      }}
-                    />
-                    <input
-                      style={{ paddingLeft: 30, width: '100%' }}
+                  <div style={{ flex: 1, minWidth: '12rem' }}>
+                    <SearchInput
+                      size="sm"
+                      aria-label="搜索必带装备"
                       value={pinQuery}
-                      placeholder="搜索装备名称、武器类型、恩宠、套装或星号词条…"
-                      onChange={(e) => setPinQuery(e.target.value)}
+                      placeholder="搜索必带装备…"
+                      title="可搜装备名称、武器类型、恩宠、套装或星号词条"
+                      onChange={e => setPinQuery(e.target.value)}
                     />
                   </div>
                   <small style={{ margin: 0 }}>共 {pinCandidates.length} 件</small>
@@ -1470,9 +1867,9 @@ export function BuildSolverDialog({
                           >
                             <div className="bs-pin-candidate-info">
                               <div className="bs-slot-name-row">
-                                <span className="tag" data-tone="muted">
+                                <Badge tone="neutral">
                                   {it.kind === 'scroll' ? '绘卷' : it.category}
-                                </span>
+                                </Badge>
                                 <span className={`bs-slot-name r-text-${Math.min(5, it.rarity)}`} title={it.name}>
                                   {it.name}
                                 </span>
@@ -1481,21 +1878,23 @@ export function BuildSolverDialog({
                                   {it.plus_value > 0 ? ` (+${it.plus_value})` : ''}
                                 </span>
                                 {it.location === 'storehouse' && (
-                                  <span className="tag" data-tone="muted">
+                                  <Badge tone="neutral">
                                     仓库
-                                  </span>
+                                  </Badge>
                                 )}
                                 {pinnedAt && (
-                                  <span className="tag" data-tone="accent">
+                                  <Badge tone="accent">
                                     必带 · {SLOT_LABEL.get(pinnedAt)}
-                                  </span>
+                                  </Badge>
                                 )}
                               </div>
                               <ItemSummary item={it} visible variant="warehouse" />
                             </div>
-                            <button
-                              type="button"
-                              className={isPinnedHere ? 'quiet danger-quiet sm' : 'sm'}
+                            <Button
+                              className="item-toggle"
+                              aria-pressed={isPinnedHere}
+                              size="xs"
+                              variant={isPinnedHere ? 'subtle' : 'secondary'}
                               onClick={() => togglePinItem(it, preferredTarget)}
                             >
                               {isPinnedHere ? (
@@ -1511,41 +1910,45 @@ export function BuildSolverDialog({
                                   <Pin size={12} /> 设为必带
                                 </>
                               )}
-                            </button>
+                            </Button>
                           </div>
                         );
                       })}
                       {pinCandidates.length > pinVisibleCount && (
-                        <button
-                          type="button"
-                          className="quiet sm"
+                        <Button
+                          size="sm"
+                          variant="ghost"
                           style={{ alignSelf: 'center', marginTop: 4 }}
-                          onClick={() => setPinVisibleCount((c) => c + PIN_PAGE_LIMIT)}
+                          onClick={() => setPinVisibleCount(c => c + PIN_PAGE_LIMIT)}
                         >
                           显示更多（还有 {pinCandidates.length - pinVisibleCount} 件）
-                        </button>
+                        </Button>
                       )}
                     </div>
                   )}
                 </div>
               </>
+            ) : calculating ? (
+              <div className="bs-empty-state" role="status">
+                <Spinner size={24} label="" />
+                <h3>{extras.immediate ? '正在查找免洗方案…' : '正在计算配装…'}</h3>
+              </div>
             ) : !dualResults ? (
               <div className="bs-empty-state">
                 <Sparkles size={28} style={{ color: 'var(--accent)', opacity: 0.85 }} />
-                <h3>选择目标恩宠或套装即可自动求解</h3>
+                <h3>{styleScopedItems.length ? '选择目标恩宠或套装即可自动求解' : '当前风格没有可用装备'}</h3>
                 <p>
-                  添加 1～4 个目标套装后，右侧会同时给出「神宝优先」和「星号优先」两套视角配装；副武器与远程武器默认仅作凑套挂件，不抢占偏好星号分。
+                  {styleScopedItems.length ? '添加 1～4 个目标。指定偏好星号后，可比较神宝优先和星号优先的搭配。' : '请切换风格或检查存档中的背包与仓库。'}
                 </p>
                 <div className="bs-quick-presets">
                   {draftPresets.length > 0 && (
-                    <button type="button" className="primary sm" onClick={applyDraftPreset}>
-                      按当前草稿套装求解（{draftPresets.map((p) => `${shortGrace(p.setName)}${p.targetPieces}`).join(' + ')}）
-                    </button>
+                    <Button size="sm" variant="primary" onClick={applyDraftPreset}>
+                      按本地方案套装求解（{draftPresets.map((p) => `${shortGrace(p.setName)}${p.targetPieces}`).join(' + ')}）
+                    </Button>
                   )}
                   {topOwnedGrace && (
-                    <button
-                      type="button"
-                      className="sm"
+                    <Button
+                      size="sm"
                       onClick={() => {
                         markEdited();
                         const def = defByName.get(topOwnedGrace.value);
@@ -1553,49 +1956,42 @@ export function BuildSolverDialog({
                       }}
                     >
                       试试库存最多的「{topOwnedGrace.label}」
-                    </button>
+                    </Button>
                   )}
+                  {styleScopedItems.length > 0 && findReadyButton}
                 </div>
               </div>
             ) : solutions.length > 0 && activeSolution && activeResult ? (
               <>
                 {/* Dual-Priority View Switcher */}
                 <div className="bs-priority-head">
-                  <div className="segmented bs-priority-tabs" role="tablist" aria-label="排序优先级视角">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={priorityTab === 'ethereal'}
-                      onClick={() => setPriorityTab('ethereal')}
-                    >
-                      <span>神宝优先</span>
-                      {etherealTop && (
-                        <span className="bs-priority-badge">
-                          神宝{etherealTop.etherealCount}
-                          {preferredStars.length > 0 ? ` · ★${etherealTop.preferredStarTotal}` : ''}
-                        </span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={priorityTab === 'stars'}
-                      onClick={() => setPriorityTab('stars')}
-                    >
-                      <span>星号优先</span>
-                      {starsTop && (
-                        <span className="bs-priority-badge">
-                          神宝{starsTop.etherealCount}
-                          {preferredStars.length > 0 ? ` · ★${starsTop.preferredStarTotal}` : ''}
-                        </span>
-                      )}
-                    </button>
+                  <div className="bs-priority-controls">
+                    {dualResults.equivalent ? <strong>推荐方案</strong> : (
+                      <Tabs
+                        size="sm"
+                        ariaLabel="排序优先级视角"
+                        value={priorityTab}
+                        onChange={mode => {
+                          setSelectedPlanId(null);
+                          setPriorityTab(mode);
+                        }}
+                        items={[
+                          { value: 'ethereal', label: '神宝优先', badge: priorityBadge(etherealTop) },
+                          { value: 'stars', label: '星号优先', badge: priorityBadge(starsTop) },
+                        ]}
+                      />
+                    )}
+                    {(solutions.length > 1 || otherTop) && (
+                      <Button size="sm" aria-haspopup="dialog" onClick={() => setComparing(true)}>
+                        <Columns2 size={14} /> 同屏对比
+                      </Button>
+                    )}
+                    {findReadyButton}
                   </div>
-                  <small style={{ margin: 0 }}>
-                    {dualResults.sameTop ? '两视角最优一致 · ' : ''}
-                    耗时 {dualResults.totalMs}ms · 候选 {activeResult.candidateTotal} 件
-                    {activeResult.truncated ? ' · 达搜索上限' : ''}
-                  </small>
+                  {selectionChanged && <small role="status">原方案已不在推荐列表，已改选首选</small>}
+                  {partialSearch && (
+                    <small>{activeResult.truncated ? '结果可能未达最优' : '还有更多备选可搜'} {searchMore}</small>
+                  )}
                 </div>
 
                 {solutions.length > 1 && (
@@ -1607,20 +2003,18 @@ export function BuildSolverDialog({
                         role="tab"
                         className="bs-plan-tab"
                         aria-selected={idx === safePlanIdx}
-                        onClick={() => {
-                          setSelectedPlanIdx(idx);
-                          setExpandedSlot(null);
-                        }}
+                        onClick={() => selectPlan(idx)}
                       >
-                        <strong>{idx === 0 ? '方案 1 · 最优' : `方案 ${idx + 1}`}</strong>
+                        <strong>方案 {idx+1} · {sol.label}</strong>
                         <span>
                           {sol.agility ? `${sol.agility}敏` : '—'}
                           {sol.weightRatio != null ? ` ${sol.weightRatio.toFixed(1)}%` : ''}
                           {' · '}
                           {sol.toughnessTemperNeededSlots.length > 0
-                            ? `坚忍${sol.toughness}→${sol.toughnessPotential}(${sol.toughnessPotentialGrade}韧)`
+                            ? `坚忍${sol.toughness}→${sol.projectedToughness}(${sol.projectedGrade}韧)`
                             : `坚忍${sol.toughness}(${sol.toughnessGrade}韧)`}
                           {' · '}神宝{sol.etherealCount}
+                          {sol.needUltimate ? ' · 需洗刚之深奥' : ''}
                           {sol.temperCount > 0 ? ` · 需洗${sol.temperCount}` : ''}
                           {sol.preferredStarTotal > 0 ? ` · ★${sol.preferredStarTotal}` : ''}
                         </span>
@@ -1640,24 +2034,24 @@ export function BuildSolverDialog({
                       >
                         <span className={set.isGrace ? 'affix-grace' : 'affix-set'}>
                           {set.isGrace ? '◆ ' : '◇ '}
-                          {set.displayName}
+                          <EffectLink setName={set.name}>{set.displayName}</EffectLink>
                         </span>
                         <strong>{set.effectivePieces}件</strong>
                       </span>
                     ))}
                     {activeSolution.hasMinusOne && (
-                      <span className="tag" data-tone="accent">
+                      <Badge tone="accent">
                         八尺 -1 生效
-                      </span>
+                      </Badge>
                     )}
                     {activeSolution.temperCount > 0 ? (
-                      <span className="tag" data-tone="warn">
+                      <Badge tone="warning">
                         需洗恩宠 {activeSolution.temperCount} 件
-                      </span>
+                      </Badge>
                     ) : (
-                      <span className="tag" data-tone="ok">
-                        全部现成免洗
-                      </span>
+                      <Badge tone="success">
+                        {activeSolution.needUltimate || activeSolution.toughnessTemperNeededSlots.length ? '恩宠免洗' : '本套无需加工'}
+                      </Badge>
                     )}
                   </div>
 
@@ -1671,13 +2065,13 @@ export function BuildSolverDialog({
                     <span
                       title={
                         activeSolution.toughnessTemperBonus > 0
-                          ? `当前 ${activeSolution.toughness}，防具全洗坚忍度可达 ${activeSolution.toughnessPotential}${activeSolution.toughnessPotential >= 320 && !activeSolution.canReachToughnessAA ? '（需刚≥150 且刚之深奥解锁 AA 韧）' : ''}`
+                          ? `当前 ${activeSolution.toughness}，加工上限 ${activeSolution.toughnessPotential}${activeSolution.toughnessPotential >= 320 && !activeSolution.canReachToughnessAA ? '（需刚≥150 且刚之深奥解锁 AA 韧）' : ''}`
                           : undefined
                       }
                     >
                       坚忍度：{activeSolution.toughness}（{activeSolution.toughnessGrade} 韧）
                       {activeSolution.toughnessTemperNeededSlots.length > 0
-                        ? ` → 洗词条可达 ${activeSolution.toughnessPotential}（需洗：${activeSolution.toughnessTemperNeededSlots.join('、')}）`
+                        ? ` → 加工后 ${activeSolution.projectedToughness}，上限 ${activeSolution.toughnessPotential}（需洗：${activeSolution.toughnessTemperNeededSlots.join('、')}）`
                         : activeSolution.toughnessTemperBonus > 0
                           ? ` · 洗词条上限 ${activeSolution.toughnessPotential}`
                           : ''}
@@ -1685,21 +2079,18 @@ export function BuildSolverDialog({
                         ? '（需刚≥150 且刚之深奥）'
                         : ''}
                     </span>
-                    {activeSolution.extraAttrPoints === 0 ? (
-                      <span className="bs-metric-ok">
-                        <CheckCircle2 size={12} style={{ verticalAlign: -2, marginRight: 3 }} />
-                        当前加点已达标
-                      </span>
-                    ) : (
-                      <span className="bs-metric-warn">
-                        <AlertTriangle size={12} style={{ verticalAlign: -2, marginRight: 3 }} />
-                        需补属性：
-                        {activeSolution.unmetReqs.map((u) => `${u.name}+${u.missing}`).join('、')}
-                        （共 +{activeSolution.extraAttrPoints} 点）
-                      </span>
-                    )}
-                    <span>神宝 {activeSolution.etherealCount} · 星号 {activeSolution.starCount}</span>
+                    <span className={statChanges.length ? 'bs-metric-warn' : 'bs-metric-ok'}>
+                      {statChanges.length && activeSolution.remainingPoints != null
+                        ? `需调整共用加点 · 方案 Lv.${budgetLevel - activeSolution.remainingPoints} · 剩余 ${activeSolution.remainingPoints} 点`
+                        : '沿用当前加点'}
+                    </span>
+                    <span>神宝 {activeSolution.etherealCount} 件{preferredStars.length > 0 &&
+                      ` · 偏好星号命中 ${activeSolution.preferredStarHits.length}/${preferredStars.length} 种`}</span>
                   </div>
+
+                  {safePlanIdx === 0 && (
+                    <small>推荐理由　{recommendation(activeSolution, solutions[1], priorityTab, preferredStars)}</small>
+                  )}
 
                   {activeSolution.preferredStarHits.length > 0 && (
                     <div className="bs-pref-hits">
@@ -1714,6 +2105,53 @@ export function BuildSolverDialog({
 
                 {/* 11-Slot Solution Preview Grid */}
                 <div className="bs-scroll-area">
+                  {(() => {
+                    const hasPassiveExtras =
+                      activeSolution.setToughness > 0 ||
+                      activeSolution.coreToughness > 0 ||
+                      Boolean(extras.powerSkill) ||
+                      Boolean(extras.clanToughness);
+                    const hasAlerts =
+                      Boolean(conflicts?.length) ||
+                      Boolean(otherWarning) ||
+                      activeSolution.needUltimate ||
+                      emptied.length > 0 ||
+                      coreChanges.length > 0 ||
+                      moved.length > 0 ||
+                      lost.length > 0;
+                    if (!hasPassiveExtras && !hasAlerts && safePlanIdx === 0) return null;
+                    return (
+                      <div className="bs-review">
+                        {hasPassiveExtras && (
+                          <span>
+                            已计入：
+                            {[
+                              activeSolution.setToughness > 0 && `套装坚忍 +${activeSolution.setToughness}`,
+                              describeCoreToughness(activeSolution, activeDraft.attributes.magic),
+                              extras.powerSkill && '刚力之法 +10%',
+                              extras.clanToughness && `武家 +${extras.clanToughness}`,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </span>
+                        )}
+                        {!!conflicts?.length && <strong>与其他方案的恩宠目标冲突（{conflicts.map(s=>s.label).join('、')}），可切换避开冲突的备选方案。</strong>}
+                        {otherWarning && <strong>{otherWarning}</strong>}
+                        {activeSolution.needUltimate && <strong>需在绘卷洗出「刚之深奥」后才能解锁 AA 档。</strong>}
+                        {emptied.length > 0 && <strong>应用后空槽：{emptied.map(s=>s.label).join('、')}</strong>}
+                        {coreChanges.length > 0 && <strong>需调整阳魂核（两种风格共用）　{coreChanges.join(' · ')}</strong>}
+                        {moved.length > 0 && <strong>将从阴之座移出 {moved.length} 枚魂核</strong>}
+                        {lost.length > 0 && <strong>将移除失效快捷键：{lost.join('、')}</strong>}
+                        {safePlanIdx > 0 && <details><summary>相比方案 1 更换 {changed.length} 件 · 坚忍度加工 {solutions[0].toughnessTemperNeededSlots.length} → {activeSolution.toughnessTemperNeededSlots.length} 件 · 洗恩宠 {solutions[0].temperCount} → {activeSolution.temperCount} 件</summary>
+                          {changed.map(({key,label})=><div key={key}>{label}　{solutions[0].slots[key]?.name ?? '空'} → {activeSolution.slots[key]?.name ?? '空'}</div>)}
+                          {preferredStars.map(name => {
+                            const count = (s:SolverSolution)=>s.preferredStarHits.find(h=>h.name===name)?.count ?? 0;
+                            return count(solutions[0]) !== count(activeSolution) && <div key={name}>★ {name}　{count(solutions[0])} → {count(activeSolution)}</div>;
+                          })}
+                        </details>}
+                      </div>
+                    );
+                  })()}
                   <div className="bs-slot-grid">
                     {SOLVER_SLOTS.map(({ key, label }) => {
                       const it = activeSolution.slots[key];
@@ -1723,21 +2161,12 @@ export function BuildSolverDialog({
                         (key === 'sub_weapon' && subWeaponAsPendant) ||
                         (key === 'ranged' && rangedAsPendant);
                       const isExpanded = expandedSlot === key;
-                      const unmet = it
-                        ? activeSolution.unmetReqs.filter((u) => {
-                            const idx = ['body', 'heart', 'stamina', 'strength', 'skill', 'intellect', 'magic'].indexOf(
-                              u.key as AttributeKey,
-                            );
-                            return (it.stat_reqs?.[idx] ?? 0) > activeDraft.attributes[u.key];
-                          })
-                        : [];
-
                       if (!it) {
                         return (
                           <div key={key} className="bs-slot-card" data-empty="true">
                             <div className="bs-slot-card-head">
                               <span className="bs-slot-label">{label}</span>
-                              <span className="tag" data-tone="muted">空槽</span>
+                              <Badge tone="neutral">空槽</Badge>
                             </div>
                             <small>当前筛选下无匹配物品，保留为空</small>
                           </div>
@@ -1763,28 +2192,25 @@ export function BuildSolverDialog({
                             <span className="bs-slot-label">{label}</span>
                             <span className="bs-slot-tags" onClick={(e) => e.stopPropagation()}>
                               {isPendant && (
-                                <span className="tag" data-tone="muted" title="仅用于凑套装/恩宠，不计入偏好星号打分">
+                                <Badge tone="neutral" title="仅用于凑套装/恩宠，不计入偏好星号打分">
                                   挂件
-                                </span>
+                                </Badge>
                               )}
                               {itemHasMinusOne(it) && (
-                                <span className="tag" data-tone="accent">
+                                <Badge tone="accent">
                                   -1
-                                </span>
-                              )}
-                              {unmet.length > 0 && (
-                                <span className="tag" data-tone="warn">
-                                  需补点
-                                </span>
+                                </Badge>
                               )}
                               {it.location === 'storehouse' && (
-                                <span className="tag" data-tone="muted">
+                                <Badge tone="neutral">
                                   仓库
-                                </span>
+                                </Badge>
                               )}
-                              <button
-                                type="button"
-                                className={`quiet sm bs-slot-action-btn ${isPinned ? 'danger-quiet' : ''}`}
+                              <Button
+                                className="item-toggle"
+                                aria-pressed={isPinned}
+                                size="xs"
+                                variant={isPinned ? 'subtle' : 'ghost'}
                                 title={isPinned ? '取消固定此件装备' : '将此件设为必带装备，锁定后继续微调其余槽位'}
                                 onClick={() => togglePinItem(it, key)}
                               >
@@ -1797,7 +2223,7 @@ export function BuildSolverDialog({
                                     <Pin size={11} /> 固定
                                   </>
                                 )}
-                              </button>
+                              </Button>
                             </span>
                           </div>
 
@@ -1812,20 +2238,42 @@ export function BuildSolverDialog({
                           </div>
                           <WeaponTraitRow item={it} />
 
+                          {(activeSolution.washTargets[key] || (key === 'scroll' && activeSolution.needUltimate)) && (
+                            <Button
+                              size="sm"
+                              disabled={key === 'scroll' ? !canPlanScroll : !canPlanEquipment}
+                              onClick={e => {
+                                e.stopPropagation();
+                                setTemperPreview({
+                                  item: it,
+                                  toughness: activeSolution.washTargets[key],
+                                  prefixes: [
+                                    ...(activeSolution.washTargets[key] ? [60609] : []),
+                                    ...(key === 'scroll' && activeSolution.needUltimate ? [17193] : []),
+                                  ],
+                                });
+                              }}
+                            >
+                              需洗 {activeSolution.washTargets[key] && '坚忍度 +' + activeSolution.washTargets[key]} {key === 'scroll' && activeSolution.needUltimate && '刚之深奥'} · 观星
+                            </Button>
+                          )}
                           {temperPlan && (
                             <div className="bs-temper-banner" onClick={(e) => e.stopPropagation()}>
                               <span>
                                 需洗恩宠：{shortGrace(temperPlan.from)} → {shortGrace(temperPlan.to)}
                               </span>
-                              <button
-                                type="button"
-                                className="sm bs-slot-action-btn"
+                              <Button
+                                size="sm"
                                 disabled={!canPlanEquipment}
-                                title={canPlanEquipment ? `打开锻造铺规划洗「${temperPlan.to}」的最短路线` : '请先在桌面端加载支持的存档'}
+                                title={
+                                  canPlanEquipment
+                                    ? `打开锻造铺规划洗「${temperPlan.to}」的最短路线`
+                                    : '请先在桌面端加载支持的存档'
+                                }
                                 onClick={() => setTemperPreview({ item: it, targetGrace: temperPlan.to })}
                               >
                                 <Wrench size={11} /> 看洗法
-                              </button>
+                              </Button>
                             </div>
                           )}
 
@@ -1846,16 +2294,14 @@ export function BuildSolverDialog({
               <>
                 <div className="bs-section-head">
                   <span className="bs-section-title" style={{ color: 'var(--danger-ink)' }}>
-                    未找到满足全部条件的配装
+                    本次未搜到满足全部条件的配装 {searchMore}
                   </span>
-                  <small style={{ margin: 0 }}>
-                    耗时 {dualResults.totalMs}ms · 扫描候选 {dualResults.ethereal.candidateTotal} 件
-                  </small>
+                  {findReadyButton}
                 </div>
 
                 <div className="bs-scroll-area">
                   <div className="bs-diag-list">
-                    {dualResults.ethereal.diagnosis.map((diag, idx) => (
+                    {(activeResult?.diagnosis ?? []).map((diag, idx) => (
                       <div key={idx} className="bs-diag-card" data-tone={diag.tone}>
                         <div className="bs-diag-head">
                           <span className="bs-diag-title">
@@ -1863,13 +2309,9 @@ export function BuildSolverDialog({
                             {diag.title}
                           </span>
                           {diag.action && (
-                            <button
-                              type="button"
-                              className="sm"
-                              onClick={() => handleDiagnosisAction(diag.action!)}
-                            >
+                            <Button size="sm" onClick={() => handleDiagnosisAction(diag.action!)}>
                               {diag.action.label}
-                            </button>
+                            </Button>
                           )}
                         </div>
                         <p className="bs-diag-detail">{diag.detail}</p>
@@ -1889,81 +2331,101 @@ export function BuildSolverDialog({
               <div>
                 <small>
                   {statCapSelection.build
-                    ? `当前选中「${statCapSelection.label}」，应用后将更新当前草稿的「${styleLabel}」装备、绘卷、阳之座 2 枚魂核${statCapSelection.recommendedGuardianSpiritId ? '及推荐守护灵' : ''}。`
-                    : '当前正在查看「全游理论天花板」参考；切回「当前库存极限」或「即穿」可一键应用到草稿。'}
+                    ? `当前选中「${statCapSelection.label}」，应用后将更新本地方案的「${styleLabel}」装备、绘卷、阳之座 2 枚魂核${statCapSelection.recommendedGuardianSpiritId ? '及推荐守护灵' : ''}。`
+                    : '仅可应用满足当前条件的库存方案。理论结果、计算中或未达标方案仅供参考。'}
                 </small>
-              </div>
-              <div className="bs-foot-right">
-                <button type="button" onClick={onClose}>
-                  关闭
-                </button>
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={!statCapSelection.build || !onApplyStatCap}
-                  onClick={() => {
-                    if (!statCapSelection.build || !onApplyStatCap) return;
-                    onApplyStatCap(
-                      statCapSelection.style,
-                      statCapSelection.build,
-                      statCapSelection.recommendedGuardianSpiritId,
-                    );
-                    onClose();
-                  }}
-                >
-                  应用到当前草稿（{styleLabel} + 阳之座）
-                </button>
               </div>
             </>
           ) : (
             <>
               <div>
-                {canAutoFillAttrs && activeSolution ? (
-                  <label className="bs-check">
-                    <input
-                      type="checkbox"
-                      checked={applyAttrs}
-                      onChange={(e) => setApplyAttrs(e.target.checked)}
-                    />
-                    <span>
-                      应用时同步补齐所需属性（+{activeSolution.extraAttrPoints} 点 → Lv.{activeSolution.minLevelNeeded}）
-                    </span>
-                  </label>
+                {calculating ? <small>计算完成后可对比或保存方案</small> : plannedStats ? (
+                  <small>
+                    最低加点　{NIOH3_ATTRIBUTES.map(({ name, key }) => name + plannedStats[key]).join(' · ')}
+                    <br />{statChanges.length
+                      ? '武士与忍者共用加点。可在进阶筛选中勾选「保留当前加点」。'
+                      : '剩余点数可在「加点」页自由分配。'}
+                  </small>
                 ) : (
                   <small>
                     {activeSolution
                       ? activeSolution.temperCount > 0
-                        ? `含 ${activeSolution.temperCount} 件待洗恩宠胚子，可先点「看洗法」核对路线；应用后仅更新当前草稿「${styleLabel}」槽位。`
-                        : `点击卡片可展开完整词条；应用后仅替换当前草稿的「${styleLabel}」装备与绘卷。`
+                        ? `含 ${activeSolution.temperCount} 件待洗恩宠胚子，可先点「看洗法」核对路线；应用后更新本地方案。`
+                        : `点击卡片可展开完整词条；应用后更新本地方案的「${styleLabel}」装备与绘卷${coreChanges.length ? '及共用阳魂核' : ''}。`
                       : '提示：仅已解锁的绘卷会参与恩宠件数统计。'}
                   </small>
                 )}
               </div>
-              <div className="bs-foot-right">
-                <button type="button" onClick={onClose}>
-                  关闭
-                </button>
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={!activeSolution || pickingPins}
-                  onClick={() => {
-                    if (!activeSolution) return;
-                    onApply(style, activeSolution, canAutoFillAttrs && applyAttrs);
-                    onClose();
-                  }}
-                >
-                  应用到当前草稿（{styleLabel}）
-                </button>
-              </div>
             </>
           )}
+          <div className="bs-foot-right">
+            <Button onClick={onClose}>关闭</Button>
+            {solverMode === 'set' && poolReady && pool.failed && <small>部分加工池未读取，对应潜力未计入</small>}
+            <Button disabled={!canApply} onClick={() => applyResult('compare')}>对比换装</Button>
+            <Button disabled={!canApply} onClick={requestUpdate}>更新当前方案</Button>
+            <Button variant="primary" disabled={!canApply} onClick={() => applyResult('copy')}>存为新方案</Button>
+          </div>
         </footer>
       </Dialog>
 
-      {temperPreview && canPlanEquipment && (
+      {open && (
+        <Dialog
+          key={activeDraft.id}
+          open={confirmUpdate}
+          hideCloseButton
+          className="panel"
+          ariaLabel="更新当前方案"
+          onClose={() => setConfirmUpdate(false)}
+        >
+          <h2 id="bs-update-title">更新「{activeDraft.name}」的{updateStyle === 'samurai' ? '武士' : '忍者'}配装？</h2>
+          <div className="template-form">
+            <div>
+              将替换该风格的装备、绘卷和加工目标，可能影响共用魂核和快捷栏。
+              {solverMode === 'set' && statChanges.length > 0 && (
+                <p>同步调整两种风格共用的加点　{statChanges.join('、')}。{otherWarning}</p>
+              )}
+              {solverMode === 'stat_cap' && !!statCapSelection.recommendedGuardianSpiritId && '同时会尝试换上推荐守护灵。'}
+            </div>
+            <small>只更新本地方案，不会写入游戏存档。想保留原方案，请取消后选择「存为新方案」。</small>
+            <div className="template-actions" data-air-density="default">
+              <Button onClick={() => setConfirmUpdate(false)}>取消</Button>
+              <Button
+                variant="primary"
+                disabled={!canApply}
+                onClick={() => {
+                  setConfirmUpdate(false);
+                  applyResult('update');
+                }}
+              >确认更新</Button>
+            </div>
+          </div>
+        </Dialog>
+      )}
+
+      {open && comparing && (solutions.length > 1 || otherTop) && (
+        <BuildCompareDialog
+          solutions={solutions}
+          priority={priorityTab}
+          singleView={dualResults?.equivalent}
+          selected={safePlanIdx}
+          otherTop={otherTop}
+          preferredStars={preferredStars}
+          subWeaponAsPendant={subWeaponAsPendant}
+          rangedAsPendant={rangedAsPendant}
+          onChoose={(mode, index) => {
+            setPriorityTab(mode);
+            selectPlan(index);
+          }}
+          onClose={() => setComparing(false)}
+        />
+      )}
+      {temperPreview?.item.kind === 'scroll' && canPlanScroll && (
+        <ScrollPlannerDialog protectBuild allowReplaceOtherUltimates={extras.scrollTemper} initialToughness={temperPreview.toughness} item={temperPreview.item} initialTargetPrefixes={temperPreview.prefixes} onClose={()=>setTemperPreview(null)}/>
+      )}
+      {temperPreview && temperPreview.item.kind !== 'scroll' && canPlanEquipment && (
         <EquipmentPlannerDialog
           item={temperPreview.item}
+          initialToughness={!!temperPreview.prefixes}
           initialTargetGraceName={temperPreview.targetGrace}
           onClose={() => setTemperPreview(null)}
         />

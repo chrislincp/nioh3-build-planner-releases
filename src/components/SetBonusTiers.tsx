@@ -1,4 +1,6 @@
+import { Badge } from '@chrislincp/air-ui';
 import { getEtherealBonusCandidate } from '../storage/builds';
+import { EffectLink } from './EffectInfo';
 import type { SetBonusDef } from '../types';
 
 interface SetBonusTiersProps {
@@ -12,7 +14,7 @@ export function SetBonusTiers({ set, codex, showEthereal, effectivePieces }: Set
   const extra = getEtherealBonusCandidate(set);
   return (
     <div className={codex ? 'codex-set-tiers' : 'affix-set-tiers'}>
-      {!set.bonuses.length && <span className="tag" data-tone="muted">套装效果待核对</span>}
+      {!set.bonuses.length && <Badge tone="neutral">套装效果待核对</Badge>}
       {set.bonuses.map((bonus, index) => {
         const ethereal = bonus === extra;
         if (ethereal && !showEthereal) return null;
@@ -26,10 +28,9 @@ export function SetBonusTiers({ set, codex, showEthereal, effectivePieces }: Set
           >
             <span className="affix-set-tier-pcs">{bonus.pieces}{codex ? '件' : ' 件'}</span>
             <span>
-              {bonus.name}
-              {!codex && bonus.formatted && <strong>{bonus.formatted}</strong>}
+              <EffectLink prefix={bonus.prefix} value={bonus.formatted}>{bonus.name}</EffectLink>
             </span>
-            {codex && <strong>{bonus.formatted}</strong>}
+            {bonus.formatted && <strong>{bonus.formatted}</strong>}
           </div>
         );
       })}

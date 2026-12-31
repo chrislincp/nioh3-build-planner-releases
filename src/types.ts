@@ -167,6 +167,7 @@ export interface CompatibilityReport {
   source: 'bundled' | 'cache' | 'remote';
   mode: 'verified' | 'compatible' | 'read_only';
   disabled: Partial<Record<Feature, string>>;
+  planner_warnings: Partial<Record<Feature, string>>;
   reason: string | null;
 }
 
@@ -217,6 +218,7 @@ export interface CharacterStats {
 export interface SaveSnapshot {
   source_label: string;
   fingerprint_sha256: string;
+  temper_context?: { difficulty: number } | null;
   checksum_valid: boolean;
   character: CharacterStats | null;
   current_shortcuts: (string | null)[][] | null;
@@ -270,6 +272,7 @@ export interface CodexPayload {
   source: string;
   sets: SetBonusDef[];
   effects: EffectTemplateDef[];
+  effect_sources?: Record<number, Record<string, string[]>>;
   consumables: string[];
   enhanced_martial_arts?: EnhancedMartialArtDef[];
   item_count: number;
@@ -370,9 +373,12 @@ export type NativeEdit = { index: number; name: string } & (
 );
 
 export interface StagedLock {
+  identity?: string;
+  replacement?: {uid: number; identity: string};
   locked: boolean;
   workshop?: string;
   cleanup?: boolean;
+  cleanupBatch?: import('./storage/cleanupStage').CleanupBatch;
   bulk?: boolean;
 }
 
@@ -852,10 +858,13 @@ export interface StatCapResponseTarget {
 }
 
 export interface StatCapRequest {
+  search_budget?: number;
+  power_skill?: boolean;
+  clan_toughness?: number;
   effect_name: string;
   targets?: StatCapTargetSpec[];
   style: 'samurai' | 'ninja';
-  agility: 'any' | 'B' | 'A';
+  agility: 'any' | 'B' | 'A' | 'AA';
   toughness?: 'any' | 'B' | 'A' | 'AA';
   allow_toughness_temper?: boolean;
   min_rarity: number;
@@ -868,6 +877,7 @@ export interface StatCapRequest {
   allow_temper: boolean;
   allow_grace_temper: boolean;
   attributes: [number, number, number, number, number, number, number];
+  current_yang?: [number | null, number | null];
   pinned_slots?: Record<string, number>;
   pinned_scroll_key?: string | null;
   secondary_effect_name?: string | null;
@@ -956,6 +966,7 @@ export interface StatCapSetActivation {
 }
 
 export interface StatCapBuildResult {
+  truncated?: boolean;
   total_raw: number;
   total_formatted: string;
   from_sets_raw: number;
@@ -980,6 +991,10 @@ export interface StatCapBuildResult {
   toughness?: number | null;
   toughness_grade?: string | null;
   toughness_potential?: number | null;
+  toughness_planned?: number | null;
+  scroll_toughness_target?: number | null;
+  scroll_toughness_max?: number | null;
+  replaces_scroll_toughness?: boolean;
   toughness_potential_grade?: string | null;
   toughness_met?: boolean | null;
   action_count: number;

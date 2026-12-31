@@ -1,5 +1,5 @@
 //! Read-only Soul Core Shrine Reroll (`魂核洗词条`) simulator & optimal route planner
-//! for PC `v3.0.2.0` (`Build 27435997`).
+//! for PC builds 27435997 and 27649325.
 //!
 //! Licensed under GPL-3.0. Offer pool filtering, weighted draw, rarity roll, and
 //! `+0x0C` counter progression are adapted from `Master-Bayesian/Nioh3-Scroll-Generator`.
@@ -17,6 +17,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_SOUL_CORE_OFFERS: usize = 5;
+const MAX_SOUL_CORE_STARS: usize = 2;
 const MAX_SOUL_CORE_STEPS: usize = 500;
 const SEED_COUNT: u32 = 0x1_0000;
 const EMPTY_EID: u32 = 0xFFFF_FFFF;
@@ -143,6 +144,12 @@ impl SoulCoreSimState {
             reroll_count: item.reroll_count,
             slots,
         })
+    }
+
+    // PC 3.01.01, RVA 0x235BE06: all stars count, including protected slots.
+    // Replacing a star with another star is allowed regardless of the total.
+    fn allows_star_on(&self, slot: &SoulCoreSlotState) -> bool {
+        slot.is_star || self.slots.iter().filter(|s| s.is_star).count() < MAX_SOUL_CORE_STARS
     }
 
     pub fn editable_slots(&self, rules: &TemperRules) -> Vec<u8> {
@@ -382,7 +389,7 @@ impl<'a> AffixConstraint<'a> {
 }
 
 // Level, rarity, progress and unlocks stay constant throughout a route. Keep
-// the native row order and weights; only slot conflicts vary between nodes.
+// the native row order and weights. Conflicts and star capacity vary by step and slot.
 fn build_offer_pool<'a>(
     rules: &'a TemperRules,
     state: &SoulCoreSimState,
@@ -443,10 +450,16 @@ fn draw_offers_raw(
         .map(|e| e.group_key)
         .unwrap_or(cur.group_key);
     let constraint = AffixConstraint::from_state(rules, state, slot);
+    // Filter rows before the weighted draw. Ordinary and starred variants can share a group.
+    let allow_star = state.allows_star_on(cur);
     let mut remaining: Vec<_> = pool
         .iter()
         .copied()
-        .filter(|c| c.group.group_key != old_group && constraint.allows(c.group))
+        .filter(|c| {
+            (allow_star || !c.effect.is_star_row())
+                && c.group.group_key != old_group
+                && constraint.allows(c.group)
+        })
         .collect();
     let Some(rar) = rules.rarity_rolls.get(usize::from(state.rarity)) else {
         return Vec::new();
@@ -527,8 +540,8 @@ fn apply_offer(
         s.effect_id = offer.effect_id;
         s.roll = offer.roll;
         s.raw_value = raw_value;
-        // Preserve existing star marker or promote if star row
-        s.is_star = s.is_star || is_star;
+        // RVA 0xFE2515: replacing with an ordinary row releases the star.
+        s.is_star = is_star;
     }
     next
 }
@@ -735,13 +748,15 @@ fn matched_target_count(state: &SoulCoreSimState, targets: &[SoulCoreTarget]) ->
         .count()
 }
 
-fn state_key(state: &SoulCoreSimState) -> (u16, Vec<(u8, u16, i32)>) {
+type SoulSlotKey = (u8, u16, i32, bool);
+
+fn state_key(state: &SoulCoreSimState) -> (u16, Vec<SoulSlotKey>) {
     (
         state.reroll_count,
         state
             .slots
             .iter()
-            .map(|s| (s.slot, s.group_key, s.raw_value))
+            .map(|s| (s.slot, s.group_key, s.raw_value, s.is_star))
             .collect(),
     )
 }
@@ -916,6 +931,20 @@ pub fn plan_soul_core_route(
         .collect();
     let pool = build_offer_pool(rules, &initial, ctx);
     let eligible_pool = target_options(rules, &initial, &pool, catalog);
+    // Only immovable stars block an entire route. Check the actual values:
+    // a group such as Luck has both ordinary and starred rows.
+    let can_roll_star = initial
+        .slots
+        .iter()
+        .any(|s| editable_slots.contains(&s.slot) && initial.allows_star_on(s));
+    let ordinary_options = (!can_roll_star).then(|| {
+        let ordinary: Vec<_> = pool
+            .iter()
+            .copied()
+            .filter(|c| !c.effect.is_star_row())
+            .collect();
+        target_options(rules, &initial, &ordinary, catalog)
+    });
     for target in missing_targets {
         let tg = target.group_key;
         let Some(option) = eligible_pool.iter().find(|o| o.group_key == tg) else {
@@ -937,6 +966,22 @@ pub fn plan_soul_core_route(
                 status: "impossible".to_string(),
                 message: format!(
                     "「{}」没有可洗出的档位落在所选范围内，请调整上下限。",
+                    option.name
+                ),
+                routes: Vec::new(),
+                expanded_states: 0,
+                exact_depth_reached: 0,
+            });
+        }
+        if ordinary_options.as_ref().is_some_and(|options| {
+            !options
+                .iter()
+                .any(|o| o.group_key == tg && o.values.iter().any(|v| target.accepts(v.raw_value)))
+        }) {
+            return Ok(SoulCorePlanResponse {
+                status: "impossible".to_string(),
+                message: format!(
+                    "两条星号词条都不能替换，普通槽无法再洗出星号。「{}」在所选范围内只有星号版。请调整目标或允许替换一条星号词条。",
                     option.name
                 ),
                 routes: Vec::new(),
@@ -1282,6 +1327,255 @@ mod tests {
             reroll_count: 0,
             item_raw_flags: 0,
         }
+    }
+
+    // PC 3.01.01, reported against 0.1.4. The screenshot gives the seed, counter,
+    // slots and offers, not the individual unlocks. Use a fully unlocked test pool.
+    fn ibaraki_75(rules: &TemperRules) -> (InventoryItem, TemperContext) {
+        let mut item = synthetic_soul_core_item(rules);
+        item.item_id = 60256;
+        item.appearance_id = item.item_id;
+        item.name = "茨木童子魂核".into();
+        item.level = 190;
+        item.plus_value = 40;
+        item.item_seed = 0x1A05_0001;
+        item.reroll_count = 75;
+        item.star_count = 2;
+        item.affix_slot_count = 5;
+        let template = item.effects[2].clone();
+        item.effects = [
+            (50866, 21),
+            (31688, 57),
+            (32626, 6),
+            (30791, 172),
+            (41977, 56),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(slot, (effect_id, raw_value))| ItemEffect {
+            slot: slot as u8,
+            effect_id,
+            prefix: rules.effect(effect_id).unwrap().group_key,
+            raw_value,
+            is_fixed: slot < 2,
+            meta_b9: if slot < 2 { 0x40 } else { 0 },
+            is_star: slot >= 3,
+            meta_b10: if slot >= 3 { 4 } else { 0 },
+            ..template.clone()
+        })
+        .collect();
+        let col = rules.item(item.item_id).unwrap().weight_col;
+        let ctx = TemperContext {
+            difficulty: 4,
+            progress: [9999; 4],
+            soul_unlocked_groups: rules
+                .effects
+                .iter()
+                .filter(|e| e.weight_for_col(col) > 0)
+                .map(|e| e.group_key)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            smith_manuals: vec![],
+        };
+        (item, ctx)
+    }
+
+    #[test]
+    fn ibaraki_two_stars_shrine_preview_and_protected_route() {
+        for build in [crate::EmbeddedBuild::V3110, crate::EmbeddedBuild::V3020] {
+            let rules = TemperRules::load_embedded(build).unwrap();
+            let catalog = GameCatalog::load_embedded(build).unwrap();
+            let (item, ctx) = ibaraki_75(&rules);
+            let preview = inspect_soul_core(&rules, &item, &ctx, &catalog);
+            let offers = &preview.slots[2].current_offers;
+            let expected = [39520, 49056, 44821, 11822, 45912];
+            assert_eq!(
+                offers.iter().map(|o| o.group_key).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(offers.iter().all(|o| !o.is_star));
+            assert_eq!(offers[0].name, "忍术伤害吸取体力");
+            assert_eq!(offers[0].formatted_value, "B-");
+            assert_eq!(offers[1].formatted_value, "-0.8%");
+            assert_eq!(offers[4].formatted_value, "+8.0%");
+
+            let request = SoulCorePlanRequest {
+                targets: vec![],
+                target_group_keys: vec![39520],
+                protected_slots: vec![3, 4],
+                max_steps: 1,
+                max_routes: 1,
+            };
+            let result = plan_soul_core_route(
+                &rules,
+                &item,
+                &ctx,
+                &request,
+                &catalog,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(result.status, "found");
+            let step = &result.routes[0].steps[0];
+            assert_eq!(
+                (step.target_slot, step.chosen_offer_index),
+                (Some(2), Some(0))
+            );
+            assert_eq!(
+                step.slot_offers
+                    .iter()
+                    .map(|o| o.group_key)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(step.slots_after[3].group_key, 65072);
+            assert_eq!(step.slots_after[4].group_key, 48731);
+            assert!(step.slots_after[3].is_star && step.slots_after[4].is_star);
+        }
+    }
+
+    #[test]
+    fn ibaraki_star_swap_refresh_and_route_identity() {
+        let rules = TemperRules::load_embedded(crate::EmbeddedBuild::V3110).unwrap();
+        let (item, ctx) = ibaraki_75(&rules);
+        let state = SoulCoreSimState::from_inventory_item(&item, &rules).unwrap();
+        let pool = build_offer_pool(&rules, &state, &ctx);
+        let refreshed = apply_refresh(&state);
+        let ordinary = draw_offers_raw(&rules, &refreshed, 2, &pool);
+        assert_eq!(
+            ordinary.iter().map(|o| o.group_key).collect::<Vec<_>>(),
+            [34761, 61630, 43399, 1475, 50397]
+        );
+        let star = draw_offers_raw(&rules, &refreshed, 3, &pool)[0];
+        assert_eq!(star.effect_id, 42480); // ★幸运
+        let swapped = apply_offer(&refreshed, 3, star, &rules);
+        assert!(swapped.slots[3].is_star && swapped.slots[4].is_star);
+        let mut single = refreshed.clone();
+        single.slots[3].is_star = false;
+        assert_ne!(state_key(&single), state_key(&refreshed));
+        assert_eq!(
+            draw_offers_raw(&rules, &single, 2, &pool)[0].effect_id,
+            58792
+        );
+    }
+
+    #[test]
+    fn ibaraki_protected_stars_only_block_star_only_values() {
+        let rules = TemperRules::load_embedded(crate::EmbeddedBuild::V3110).unwrap();
+        let catalog = GameCatalog::load_embedded(crate::EmbeddedBuild::V3110).unwrap();
+        let (item, ctx) = ibaraki_75(&rules);
+        let mut request = SoulCorePlanRequest {
+            targets: vec![SoulCoreTarget {
+                group_key: 15118, // 幸运
+                min_raw_value: Some(50),
+                max_raw_value: None,
+            }],
+            target_group_keys: vec![],
+            protected_slots: vec![3, 4],
+            max_steps: 10,
+            max_routes: 1,
+        };
+        let plan = |req: &SoulCorePlanRequest| {
+            plan_soul_core_route(&rules, &item, &ctx, req, &catalog, &AtomicBool::new(false))
+                .unwrap()
+        };
+        let blocked = plan(&request);
+        assert_eq!(blocked.status, "impossible");
+        assert_eq!(blocked.expanded_states, 0);
+        assert!(blocked.message.contains("星号"));
+        request.targets[0].min_raw_value = None;
+        let ordinary = plan(&request);
+        assert_eq!(ordinary.status, "found");
+        assert!(ordinary.routes[0]
+            .steps
+            .iter()
+            .all(|step| !step.chosen_is_star));
+    }
+
+    #[test]
+    fn ibaraki_editable_star_can_swap_even_with_two_other_stars() {
+        let rules = TemperRules::load_embedded(crate::EmbeddedBuild::V3110).unwrap();
+        let catalog = GameCatalog::load_embedded(crate::EmbeddedBuild::V3110).unwrap();
+        let (mut item, ctx) = ibaraki_75(&rules);
+        let request = SoulCorePlanRequest {
+            targets: vec![SoulCoreTarget {
+                group_key: 32432, // ★守护灵技的精力伤害 +5.7%
+                min_raw_value: Some(57),
+                max_raw_value: Some(57),
+            }],
+            target_group_keys: vec![],
+            protected_slots: vec![2, 3],
+            max_steps: 1,
+            max_routes: 1,
+        };
+        // Also exercise a synthetic over-cap input. The native exemption
+        // depends on the destination's star bit regardless of the total.
+        for extra_star in [false, true] {
+            item.effects[2].is_star = extra_star;
+            item.effects[2].meta_b10 = if extra_star { 4 } else { 0 };
+            item.star_count = if extra_star { 3 } else { 2 };
+            let result = plan_soul_core_route(
+                &rules,
+                &item,
+                &ctx,
+                &request,
+                &catalog,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(result.status, "found", "extra_star={extra_star}");
+            let step = &result.routes[0].steps[0];
+            assert_eq!(step.target_slot, Some(4));
+            assert_eq!(step.chosen_offer_index, Some(1));
+            assert!(step.chosen_is_star && step.slots_after[4].is_star);
+        }
+    }
+
+    #[test]
+    fn ibaraki_route_releases_then_reuses_a_star() {
+        let rules = TemperRules::load_embedded(crate::EmbeddedBuild::V3110).unwrap();
+        let catalog = GameCatalog::load_embedded(crate::EmbeddedBuild::V3110).unwrap();
+        let (item, ctx) = ibaraki_75(&rules);
+        let request = SoulCorePlanRequest {
+            targets: vec![],
+            target_group_keys: vec![21758, 17973], // 灵力 + 造成属性伤害时吸取体力
+            protected_slots: vec![4],
+            max_steps: 2,
+            max_routes: 1,
+        };
+        let result = plan_soul_core_route(
+            &rules,
+            &item,
+            &ctx,
+            &request,
+            &catalog,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(result.status, "found");
+        let steps = &result.routes[0].steps;
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].target_slot, Some(3));
+        assert!(!steps[0].chosen_is_star && !steps[0].slots_after[3].is_star);
+        assert_eq!(steps[1].reroll_count_before, 76);
+        assert_eq!(steps[1].target_slot, Some(2));
+        assert_eq!(steps[1].slot_offers[0].effect_id, 58792);
+        assert!(steps[1].chosen_is_star && steps[1].slots_after[2].is_star);
+        assert!(!steps[1].slots_after[3].is_star && steps[1].slots_after[4].is_star);
+
+        // Once the second star is regained, the now ordinary slot is capped again.
+        let state = SoulCoreSimState::from_inventory_item(&item, &rules).unwrap();
+        let pool = build_offer_pool(&rules, &state, &ctx);
+        let first = draw_offers_raw(&rules, &state, 3, &pool)[0];
+        let one_star = apply_offer(&state, 3, first, &rules);
+        let second = draw_offers_raw(&rules, &one_star, 2, &pool)[0];
+        let two_stars = apply_offer(&one_star, 2, second, &rules);
+        let offers = draw_offers_raw(&rules, &two_stars, 3, &pool);
+        assert_eq!(
+            offers.iter().map(|o| o.group_key).collect::<Vec<_>>(),
+            [12692, 14879, 48970, 49056, 32536]
+        );
     }
 
     #[test]

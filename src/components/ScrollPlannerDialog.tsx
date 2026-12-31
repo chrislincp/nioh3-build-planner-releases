@@ -1,3 +1,4 @@
+import { Badge, Button, Dialog, Input, SearchInput, Table, Tabs } from '@chrislincp/air-ui';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -5,7 +6,6 @@ import {
   Loader2,
   Lock,
   Play,
-  Search,
   Sparkles,
   Square,
   Unlock,
@@ -16,7 +16,10 @@ import {
   inspectScrollPlanner,
   planScrollRoute,
 } from '../api';
-import { Dialog } from './Dialog';
+import { PlannerFeedback, effectText } from './PlannerFeedback';
+import { ULTIMATE_STAMINA_PREFIX } from '../storage/growth';
+import { PlannerWarning } from './PlannerWarning';
+import { EffectLink } from './EffectInfo';
 import { Select } from './Select';
 import type {
   InventoryItem,
@@ -29,6 +32,13 @@ import type {
 interface ScrollPlannerDialogProps {
   item: InventoryItem;
   initialTargetPrefixes?: readonly number[];
+  protectBuild?: boolean;
+  allowReplaceOtherUltimates?: boolean;
+  initialToughness?: number;
+  buildTargets?: { prefixes: number[]; value: number }[];
+  protectedPrefixes?: number[];
+  materialEffects?: Record<string, number>;
+  allowReplaceToughness?: boolean;
   onClose: () => void;
 }
 
@@ -92,7 +102,8 @@ function ScrollTargetNumericInput({
   return (
     <div className="scroll-target-num" title={`范围 ${opt.min_formatted}~${opt.max_formatted}`}>
       <span className="scroll-target-num-prefix">{prefix}</span>
-      <input
+      <Input
+        size="sm"
         type="number"
         disabled={disabled}
         step={isPct ? 0.1 : 1}
@@ -101,7 +112,7 @@ function ScrollTargetNumericInput({
         placeholder={`${minDisplay}~${maxDisplay}`}
         aria-label={`${opt.name} 最低数值`}
         value={text}
-        onChange={(e) => {
+        onChange={e => {
           const val = e.target.value;
           setText(val);
           const trimmed = val.trim().replace(/^[+-]/, '');
@@ -115,7 +126,7 @@ function ScrollTargetNumericInput({
           }
         }}
         onBlur={() => commit(text)}
-        onKeyDown={(e) => {
+        onKeyDown={e => {
           if (e.key === 'Enter') e.currentTarget.blur();
         }}
       />
@@ -129,8 +140,7 @@ function optionsConflict(a: ScrollPoolOption, b: ScrollPoolOption): boolean {
   return ((a.conflict_lo & b.conflict_lo) !== 0) || ((a.conflict_hi & b.conflict_hi) !== 0);
 }
 
-export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: ScrollPlannerDialogProps) => {
-  const dialog = useRef<HTMLDialogElement>(null);
+export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, protectBuild, allowReplaceOtherUltimates, initialToughness, buildTargets, protectedPrefixes, materialEffects, allowReplaceToughness, onClose }: ScrollPlannerDialogProps) => {
   const [inspect, setInspect] = useState<ScrollInspectPayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -145,12 +155,6 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
   const [result, setResult] = useState<ScrollPlanResponse | null>(null);
   const [activeRouteIdx, setActiveRouteIdx] = useState(0);
 
-  useLayoutEffect(() => {
-    const node = dialog.current!;
-    node.showModal();
-    return () => node.close();
-  }, []);
-
   useEffect(() => {
     let alive = true;
     setLoadError(null);
@@ -161,22 +165,41 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
       .then((payload) => {
         if (!alive) return;
         setInspect(payload);
+        const toughness = buildTargets?.find(t => t.prefixes.includes(60609))?.value ?? initialToughness;
         const defaultProtected = payload.current_slots
-          .filter((s) => s.is_grace || s.effect_id === UNFINISHED_MASTERPIECE_EID)
+          .filter((s) => s.is_grace || s.effect_id === UNFINISHED_MASTERPIECE_EID ||
+            (protectBuild && (s.is_special_pool || s.name.includes('指引') ||
+              s.prefix === ULTIMATE_STAMINA_PREFIX || s.prefix === 46078 || protectedPrefixes?.includes(s.prefix) ||
+              (!allowReplaceOtherUltimates && s.name.includes('深奥')) ||
+              (materialEffects?.[s.name] != null && s.raw_value >= materialEffects[s.name]) ||
+              (s.prefix === 60609 && !allowReplaceToughness && s.raw_value >= (toughness ?? 0)))))
           .map((s) => s.slot);
         setProtectedSlots(defaultProtected);
-        if (initialTargetPrefixes && initialTargetPrefixes.length > 0) {
+        const requested = buildTargets ?? (materialEffects && Object.keys(materialEffects).length ? [
+          ...Object.entries(materialEffects).map(([name, value]) => ({
+            prefixes: payload.eligible_targets.filter(o => o.name === name).map(o => o.prefix), value,
+          })),
+          ...(initialTargetPrefixes ?? []).map(prefix => ({
+            prefixes: [prefix], value: prefix === 60609 ? initialToughness ?? 0 : 0,
+          })),
+        ] : undefined);
+        if (requested) {
+          setTargets(requested.flatMap(target => {
+            const opt = payload.eligible_targets.find(o => target.prefixes.includes(o.prefix) &&
+              !o.is_special_pool && o.max_raw_value >= target.value &&
+              !payload.current_slots.some(s => s.prefix === o.prefix && (s.is_fixed || defaultProtected.includes(s.slot))));
+            return opt ? [{ prefix: opt.prefix, min_raw_value: target.value, require_star: opt.is_star }] : [];
+          }));
+        } else if (initialTargetPrefixes && initialTargetPrefixes.length > 0) {
           const prefSet = new Set(initialTargetPrefixes);
-          const prefill = payload.eligible_targets.find((opt) => prefSet.has(opt.prefix));
-          if (prefill) {
-            setTargets([
-              {
-                prefix: prefill.prefix,
-                min_raw_value: null,
-                require_star: prefill.is_star,
-              },
-            ]);
-          }
+          const candidates = payload.eligible_targets.filter(opt=>prefSet.has(opt.prefix));
+          const prefill = protectBuild ? candidates.filter(opt=>!payload.current_slots.some(s=>
+            s.prefix === opt.prefix && defaultProtected.includes(s.slot))) : candidates.slice(0,1);
+          setTargets(prefill.map(opt=>({
+            prefix:opt.prefix,
+            min_raw_value:opt.prefix === 60609 ? initialToughness ?? null : null,
+            require_star:opt.is_star,
+          })));
         }
       })
       .catch((err) => {
@@ -308,7 +331,7 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
   const activeRoute = result?.routes[activeRouteIdx] ?? result?.routes[0] ?? null;
 
   const hasRangeChoices = (opt: ScrollPoolOption | undefined) =>
-    Boolean(opt && opt.min_raw_value < opt.max_raw_value && (opt.values?.length ?? 0) > 1);
+    Boolean(opt?.max_formatted && opt.min_formatted !== opt.max_formatted && (opt.values?.length ?? 0) > 1);
 
   const simpleTargets = targets.filter((t) => !hasRangeChoices(optionByPrefix.get(t.prefix)));
   const rangedTargets = targets.filter((t) => hasRangeChoices(optionByPrefix.get(t.prefix)));
@@ -335,10 +358,11 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
 
   return (
     <Dialog
-      ref={dialog}
+      open
+      hideCloseButton
       className="panel scroll-planner-dialog"
-      aria-labelledby="scroll-planner-title"
-      onDismiss={() => {
+      ariaLabel="绘卷观星"
+      onClose={() => {
         void cancelScrollPlan();
         onClose();
       }}
@@ -349,35 +373,47 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
           <h2 id="scroll-planner-title" className={`r-text-${Math.min(5, item.rarity)}`}>
             洗词条规划 · {item.name}
           </h2>
-          <span className="tag" data-tone="muted">Lv.{item.level}</span>
+          <Badge tone="neutral">Lv.{item.level}</Badge>
           {inspect && (
             <>
-              <span className="tag" data-tone={inspect.unlocked ? 'success' : 'warning'}>
+              <Badge tone={inspect.unlocked ? 'success' : 'warning'}>
                 {inspect.unlocked ? '已解锁' : '未解锁（需先通关 1 把）'}
-              </span>
-              <span className="tag" data-tone={inspect.remaining_attempts === 0 ? 'warning' : 'muted'}>
+              </Badge>
+              <Badge tone={inspect.remaining_attempts === 0 ? 'warning' : 'neutral'}>
                 余 {inspect.remaining_attempts} 次 · 已洗 {inspect.clear_count} 轮
-              </span>
+              </Badge>
               {inspect.painted ? (
-                <span className="tag" data-tone="brass">已添画</span>
+                <Badge tone="gold">已添画</Badge>
               ) : inspect.painting_clears_needed != null ? (
-                <span className="tag" data-tone="brass">
+                <Badge tone="gold">
                   预计再打 {inspect.painting_clears_needed} 把添画成功
-                </span>
+                </Badge>
               ) : null}
               {inspect.finishing_clears_needed != null && (
-                <span className="tag" data-tone="brass">
+                <Badge tone="gold">
                   画龙点睛：预计再打 {inspect.finishing_clears_needed} 把成功
                   {inspect.finishing_new_rarity === 5 ? '（升神宝）' : inspect.finishing_new_rarity === 4 ? '（升神器）' : ''}
                   {inspect.finishing_grace_name ? ` → ${inspect.finishing_grace_name}` : ''}
-                </span>
+                </Badge>
               )}
             </>
           )}
+          <PlannerFeedback module="绘卷观星" item={item} details={() => [
+            '下轮候选　' + (inspect?.next_round_preview.map(effectText).join('、') || '无'),
+            inspect?.finishing_grace_name ? '画龙点睛　' + inspect.finishing_grace_name : '',
+            '目标词条　' + (targets.map(t => {
+              const opt = optionByPrefix.get(t.prefix);
+              const min = opt?.values?.find(v => v.raw_value === t.min_raw_value)?.label;
+              return (t.require_star ? '★' : '') + (opt?.name ?? '未知') + (min ? ' ≥ ' + min : '');
+            }).join('、') || '未选择'),
+            '保护槽位　' + (protectedSlots.map(i => i + 1).join('、') || '无') + ' · 最多 ' + maxSteps + ' 步',
+            planError ? '规划失败' : result?.infeasibility_reason ?? '',
+            ...(activeRoute?.steps.map(s => s.round + '. ' + s.action_label + ' · ' + s.candidates.map(effectText).join('、')) ?? []),
+          ]} />
         </div>
-        <button
-          type="button"
-          className="quiet sm"
+        <Button
+          size="sm"
+          variant="ghost"
           aria-label="关闭洗词条规划"
           onClick={() => {
             void cancelScrollPlan();
@@ -385,9 +421,10 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
           }}
         >
           <X size={16} />
-        </button>
+        </Button>
       </div>
 
+      <PlannerWarning feature="scroll" />
       {loadError ? (
         <div className="danger-box" style={{ margin: '0.8rem 0' }}>
           <AlertTriangle size={14} style={{ verticalAlign: -2, marginRight: 6 }} />
@@ -395,12 +432,12 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
         </div>
       ) : !inspect ? (
         <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--muted)' }}>
-          正在读取绘卷规则与种子状态…
+          正在读取绘卷洗练规则与候选状态…
         </div>
       ) : !inspect.supported ? (
         <div className="danger-box" style={{ margin: '0.8rem 0' }}>
           <AlertTriangle size={14} style={{ verticalAlign: -2, marginRight: 6 }} />
-          {inspect.unsupported_reason ?? '当前绘卷暂不支持确定性路径规划。'}
+          {inspect.unsupported_reason ?? '当前绘卷暂不支持洗练路径规划。'}
         </div>
       ) : (
         <div className="scroll-planner-body">
@@ -411,16 +448,20 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
             <section className="scroll-planner-card scroll-slots-compact-card">
               <div className="section-head" style={{ marginBottom: 0 }}>
                 <span>当前词条（点锁保护槽位）</span>
-                <span style={{ fontSize: '0.71rem', color: 'var(--subtle)', fontVariantNumeric: 'tabular-nums' }}>
-                  Seed {inspect.seed_hex}
-                </span>
               </div>
               <div className="scroll-slot-compact-list">
                 {inspect.current_slots.map((sl) => {
                   const isProt = protectedSlots.includes(sl.slot);
-                  const name = sl.effect_id === UNFINISHED_MASTERPIECE_EID && inspect.finishing_grace_name
+                  const keepStamina = protectBuild && allowReplaceOtherUltimates && sl.prefix === ULTIMATE_STAMINA_PREFIX;
+                  const isUnfinished = sl.effect_id === UNFINISHED_MASTERPIECE_EID && Boolean(inspect.finishing_grace_name);
+                  const name = isUnfinished
                     ? `${sl.name}（${inspect.finishing_grace_name}）`
                     : sl.name;
+                  const setLinkName = sl.is_grace
+                    ? sl.name
+                    : isUnfinished
+                      ? inspect.finishing_grace_name ?? undefined
+                      : undefined;
                   return (
                     <div
                       key={sl.slot}
@@ -438,23 +479,26 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                         title={`${name}${sl.formatted_value ? ` ${sl.formatted_value}` : ''}`}
                       >
                         {sl.is_star ? '★' : ''}
-                        {name}
+                        <EffectLink prefix={sl.prefix} setName={setLinkName} value={sl.formatted_value}>{name}</EffectLink>
                       </span>
                       {sl.formatted_value && (
                         <strong className="scroll-slot-val">{sl.formatted_value}</strong>
                       )}
-                      {sl.is_fixed ? (
-                        <span className="scroll-slot-badge">固有</span>
+                      {sl.is_fixed || keepStamina ? (
+                        <span className="scroll-slot-badge">{sl.is_fixed ? '固有' : '保留'}</span>
                       ) : (
-                        <button
-                          type="button"
-                          className={`quiet sm scroll-prot-icon${isProt ? ' is-protected' : ''}`}
+                        <Button
+                          className="item-toggle"
+                          size="xs"
+                          variant={isProt ? 'subtle' : 'ghost'}
+                          iconOnly
+                          aria-label={isProt ? '允许替换此槽' : '保护此槽'}
                           title={isProt ? '已保护（点击允许替换）' : '可替换（点击保护此槽）'}
                           aria-pressed={isProt}
                           onClick={() => toggleProtectedSlot(sl.slot)}
                         >
                           {isProt ? <Lock size={11} /> : <Unlock size={11} />}
-                        </button>
+                        </Button>
                       )}
                     </div>
                   );
@@ -471,22 +515,22 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                     {mutableSlotCapacity != null ? ` / ${mutableSlotCapacity} 槽` : ''}）
                   </span>
                   {overSlotCapacity && (
-                    <span className="tag" data-tone="warning" title="选中的目标数超过当前可洗槽位数（含未触发添画），计算会失败">
+                    <Badge tone="warning" title="选中的目标数超过当前可洗槽位数（含未触发添画），计算会失败">
                       超出可洗槽位
-                    </span>
+                    </Badge>
                   )}
                 </span>
                 {targets.length > 0 && (
-                  <button
-                    type="button"
-                    className="quiet sm"
+                  <Button
+                    size="sm"
+                    variant="ghost"
                     onClick={() => {
                       setTargets([]);
                       setResult(null);
                     }}
                   >
                     清空
-                  </button>
+                  </Button>
                 )}
               </div>
 
@@ -498,16 +542,17 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                       <span key={t.prefix} className="scroll-target-pill">
                         <span className={opt?.is_star ? 'affix-star' : undefined}>
                           {opt?.is_star ? '★' : ''}
-                          {opt?.name ?? `0x${t.prefix.toString(16)}`}
+                          <EffectLink prefix={t.prefix}>{opt?.name ?? `0x${t.prefix.toString(16)}`}</EffectLink>
                         </span>
-                        <button
-                          type="button"
-                          className="scroll-target-pill-x"
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          iconOnly
                           aria-label="移除目标"
                           onClick={() => opt && toggleTarget(opt)}
                         >
                           <X size={11} />
-                        </button>
+                        </Button>
                       </span>
                     );
                   })}
@@ -535,7 +580,7 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                           title={`${opt.name}（${opt.min_formatted}~${opt.max_formatted}）`}
                         >
                           {opt.is_star ? '★ ' : ''}
-                          {opt.name}
+                          <EffectLink prefix={opt.prefix}>{opt.name}</EffectLink>
                         </span>
                         <div className="scroll-range-controls">
                           {kind === 'grade' ? (
@@ -564,24 +609,27 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                               onChange={(val) => updateTargetMin(t.prefix, val)}
                             />
                           )}
-                          <button
-                            type="button"
-                            className={`quiet sm scroll-range-max-btn${limited && t.min_raw_value === highest ? ' is-max' : ''}`}
+                          <Button
+                            aria-pressed={limited && t.min_raw_value === highest}
+                            className="item-toggle"
+                            size="xs"
+                            variant={limited && t.min_raw_value === highest ? 'subtle' : 'ghost'}
                             disabled={planning}
                             title={limited ? '恢复不限' : `一键设为最高（${opt.max_formatted}）`}
                             onClick={() => updateTargetMin(t.prefix, limited ? null : highest)}
                           >
                             {limited ? '不限' : '最高'}
-                          </button>
-                          <button
-                            type="button"
-                            className="scroll-target-pill-x"
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            iconOnly
                             disabled={planning}
                             aria-label={`移除目标 ${opt.name}`}
                             onClick={() => toggleTarget(opt)}
                           >
                             <X size={12} />
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     );
@@ -590,36 +638,26 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
               )}
 
               <div className="scroll-pool-toolbar">
-                <div className="scroll-pool-tabs" role="tablist" aria-label="词条分类">
-                  {(
-                    [
-                      ['all', '全部'],
-                      ['star', '★ 深奥'],
-                      ...(hasSpecialSlot ? ([['special', '指引']] as const) : []),
-                      ['normal', '常规'],
-                    ] as const
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      role="tab"
-                      aria-selected={poolTab === id}
-                      className={`scroll-pool-tab${poolTab === id ? ' is-active' : ''}`}
-                      onClick={() => setPoolTab(id)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <div className="scroll-search-box">
-                  <Search size={13} style={{ color: 'var(--subtle)', flex: 'none' }} />
-                  <input
-                    type="search"
-                    placeholder="过滤词条名…"
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                  />
-                </div>
+                <Tabs
+                  size="sm"
+                  className="scroll-pool-tabs"
+                  ariaLabel="词条分类"
+                  value={poolTab}
+                  onChange={setPoolTab}
+                  items={[
+                    { value: 'all', label: '全部' },
+                    { value: 'star', label: '★ 深奥' },
+                    ...(hasSpecialSlot ? [{ value: 'special' as const, label: '指引' }] : []),
+                    { value: 'normal', label: '常规' },
+                  ]}
+                />
+                <SearchInput
+                  size="sm"
+                  type="search"
+                  placeholder="过滤词条名…"
+                  value={query}
+                  onChange={e => setQuery(e.target.value)}
+                />
               </div>
 
               <div className="scroll-pool-list">
@@ -644,9 +682,9 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                           {opt.is_star ? '★ ' : ''}
                           {opt.name}
                           {opt.is_special_pool && (
-                            <span className="tag" data-tone="brass" style={{ marginLeft: 6 }}>
+                            <Badge tone="gold" style={{ marginLeft: 6 }}>
                               指引
-                            </span>
+                            </Badge>
                           )}
                         </span>
                         <span className="scroll-pool-meta">
@@ -672,29 +710,23 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
             <div className="scroll-plan-controls">
               <label className="scroll-steps-field">
                 <span>最多轮数</span>
-                <input
+                <Input
+                  size="sm"
                   type="number"
                   min={1}
                   max={25}
                   value={maxSteps}
-                  onChange={(e) =>
-                    setMaxSteps(Math.max(1, Math.min(25, Number(e.target.value) || 15)))
-                  }
+                  onChange={e => setMaxSteps(Math.max(1, Math.min(25, Number(e.target.value) || 15)))}
                 />
               </label>
               {planning ? (
-                <button type="button" className="danger sm" onClick={handleCancel}>
-                  <Square size={12} /> 取消搜索
-                </button>
+                <Button variant="danger" onClick={handleCancel}>
+                  <Square size={13} /> 取消搜索
+                </Button>
               ) : (
-                <button
-                  type="button"
-                  className="primary"
-                  disabled={targets.length === 0}
-                  onClick={runPlan}
-                >
+                <Button variant="primary" disabled={targets.length === 0} onClick={runPlan}>
                   <Play size={13} /> 计算最优路径
-                </button>
+                </Button>
               )}
             </div>
           </div>
@@ -710,26 +742,21 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
               <div className="scroll-planner-empty scroll-planner-loading" role="status" aria-live="polite">
                 <Loader2 size={26} className="scroll-spinner" />
                 <div style={{ fontWeight: 600, color: 'var(--text-strong)' }}>
-                  正在计算最优洗词条路径…
+                  正在推演最短洗词条步骤…
                 </div>
                 <div style={{ fontSize: '0.78rem', color: 'var(--subtle)' }}>
-                  目标 {targets.length} 条 · 最多搜索 {maxSteps} 轮（后台线程计算中，不会卡顿界面）
+                  目标 {targets.length} 条 · 最多推演 {maxSteps} 轮，请稍候…
                 </div>
-                <button
-                  type="button"
-                  className="danger sm"
-                  style={{ marginTop: 6 }}
-                  onClick={handleCancel}
-                >
-                  <Square size={12} /> 取消搜索
-                </button>
+                <Button size="sm" variant="danger" style={{ marginTop: 6 }} onClick={handleCancel}>
+                  <Square size={12} /> 取消推演
+                </Button>
               </div>
             ) : !result ? (
               <div className="scroll-planner-empty">
                 <Sparkles size={22} style={{ color: 'var(--accent)', opacity: 0.75 }} />
                 <div>在左侧选择目标词条后点击「计算最优路径」</div>
                 <div style={{ fontSize: '0.78rem', color: 'var(--subtle)', maxWidth: 420 }}>
-                  系统将按本绘卷确定性种子、词条池与添画进度，计算出最少挑战轮数以及每轮替换哪槽或保留不替换。
+                  系统将按本绘卷的词条候选顺序与添画进度，计算出最少挑战轮数以及每轮替换哪槽或保留不替换。
                 </div>
               </div>
             ) : !result.feasible ? (
@@ -754,18 +781,15 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                 <div className="scroll-result-summary">
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                     {result.routes.map((rt, idx) => (
-                      <button
+                      <Button
+                        size="sm"
+                        variant={idx === activeRouteIdx ? 'primary' : 'secondary'}
                         key={idx}
-                        type="button"
-                        className={idx === activeRouteIdx ? 'primary sm' : 'sm'}
                         onClick={() => setActiveRouteIdx(idx)}
                       >
                         路线 {idx + 1} · {rt.total_reroll_steps} 轮
-                      </button>
+                      </Button>
                     ))}
-                  </div>
-                  <div style={{ fontSize: '0.74rem', color: 'var(--subtle)' }}>
-                    扩展 {result.searched_nodes.toLocaleString()} 状态 · 精确最深 {result.exact_depth_reached} 轮
                   </div>
                 </div>
 
@@ -781,7 +805,7 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                 </div>
 
                 <div className="scroll-steps-table-wrap">
-                  <table className="scroll-steps-table">
+                  <Table compact sticky className="scroll-steps-table">
                     <thead>
                       <tr>
                         <th style={{ width: '4.4rem' }}>轮次</th>
@@ -796,14 +820,14 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                           <td>
                             <strong>第 {st.round} 轮</strong>
                             {st.finishing_triggered && (
-                              <div className="tag" data-tone="brass" style={{ marginTop: 4 }}>
+                              <Badge tone="gold" style={{ marginTop: 4 }}>
                                 画龙点睛
-                              </div>
+                              </Badge>
                             )}
                             {st.painting_triggered && (
-                              <div className="tag" data-tone="brass" style={{ marginTop: 4 }}>
+                              <Badge tone="gold" style={{ marginTop: 4 }}>
                                 添画成功
-                              </div>
+                              </Badge>
                             )}
                           </td>
                           <td>
@@ -819,7 +843,7 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                                     <span className="scroll-cand-slot">槽{c.slot + 1}</span>
                                     <span className={`scroll-cand-name${c.is_star ? ' affix-star' : ''}`}>
                                       {c.is_star ? '★' : ''}
-                                      {c.name}
+                                      <EffectLink prefix={c.prefix} value={c.formatted_value}>{c.name}</EffectLink>
                                     </span>
                                     {c.formatted_value && (
                                       <strong className="scroll-cand-val">{c.formatted_value}</strong>
@@ -831,21 +855,24 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                           </td>
                           <td>
                             <div className="scroll-action-cell">
-                              <span
-                                className="tag scroll-action-tag"
-                                data-tone={st.action.type === 'replace' ? 'accent' : 'muted'}
+                              <Badge
+                                className="scroll-action-tag"
+                                tone={st.action.type === 'replace' ? 'accent' : 'neutral'}
                               >
                                 {st.action_label}
-                              </span>
+                              </Badge>
                               {st.finishing_grace && (
                                 <div className="scroll-paint-note">
-                                  + 画龙点睛{st.finishing_new_rarity === 5 ? '（升神宝）' : ''}：{st.finishing_grace.name}
+                                  + 画龙点睛{st.finishing_new_rarity === 5 ? '（升神宝）' : ''}：
+                                  <EffectLink setName={st.finishing_grace.name}>{st.finishing_grace.name}</EffectLink>
                                 </div>
                               )}
                               {st.painting_effect && (
                                 <div className="scroll-paint-note">
                                   + 添画新增：{st.painting_effect.is_star ? '★' : ''}
-                                  {st.painting_effect.name}
+                                  <EffectLink prefix={st.painting_effect.prefix} value={st.painting_effect.formatted_value}>
+                                    {st.painting_effect.name}
+                                  </EffectLink>
                                   {st.painting_effect.formatted_value
                                     ? ` ${st.painting_effect.formatted_value}`
                                     : ''}
@@ -861,7 +888,7 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                                   className={`scroll-after-pill${sl.matched_target ? ' is-hit' : ''}`}
                                 >
                                   {sl.is_star ? '★' : ''}
-                                  {sl.name}
+                                  <EffectLink prefix={sl.prefix} value={sl.formatted_value}>{sl.name}</EffectLink>
                                   {sl.formatted_value ? ` ${sl.formatted_value}` : ''}
                                 </span>
                               ))}
@@ -870,7 +897,7 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
                         </tr>
                       ))}
                     </tbody>
-                  </table>
+                  </Table>
                 </div>
               </>
             )}
@@ -879,8 +906,8 @@ export const ScrollPlannerDialog = ({ item, initialTargetPrefixes, onClose }: Sc
       )}
 
       <div className="scroll-planner-foot">
-        <span>规则基线：{inspect?.game_build ?? '待核对'} · 预测结果请在游戏中核对</span>
-        <span>纯只读路径规划，不修改绘卷词条或种子</span>
+        <span>规则版本：{inspect?.game_build ?? '待核对'}</span>
+        <span>仅提供洗练步骤建议，不会修改你的存档或绘卷</span>
       </div>
     </Dialog>
   );

@@ -10,7 +10,7 @@ fn steam_root() -> Option<PathBuf> {
     })
 }
 
-fn is_slot(name: &str) -> bool {
+pub(super) fn is_slot(name: &str) -> bool {
     name.len() == 10
         && name.to_ascii_uppercase().starts_with("SAVEDATA")
         && name.as_bytes()[8..].iter().all(u8::is_ascii_digit)

@@ -65,7 +65,12 @@ export function templateFilters(template: WarehouseTemplate, options: ReturnType
     return {
       ...defaultWarehouseFilters,
       ...template.filters,
-      search: { ...search, selectedGraces: search.selectedGraces.filter(isVisibleSetName) },
+      search: {
+        ...defaultItemSearch,
+        ...search,
+        effectStarOnly: !search.effectNormalOnly && (search.effectStarOnly ?? defaultItemSearch.effectStarOnly),
+        selectedGraces: search.selectedGraces.filter(isVisibleSetName),
+      },
     };
   }
   const expand = (values: string[], choices: { value: string }[]) => {
@@ -79,7 +84,7 @@ export function templateFilters(template: WarehouseTemplate, options: ReturnType
       ...defaultItemSearch,
       selectedGraces: expand(template.grace_or_set_any.filter(isVisibleSetName), options.graceOptions),
       selectedEffects: effect ? expand([effect.query], options.effectOptions) : [],
-      effectStarOnly: effect?.star_mode === 'star_only',
+      effectStarOnly: effect?.star_mode == null ? defaultItemSearch.effectStarOnly : effect.star_mode === 'star_only',
       effectNormalOnly: effect?.star_mode === 'normal_only',
     },
     minRarity: template.min_rarity ?? 0,

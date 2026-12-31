@@ -1,9 +1,10 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Search, X } from 'lucide-react';
+import { Badge, Button, Dialog, SearchInput, SegmentedControl } from '@chrislincp/air-ui';
+import { useMemo, useState } from 'react';
+import { ChevronDown, ChevronRight, X } from 'lucide-react';
 import { aggregateBuildEffects } from '../storage/buildEffects';
 import type { BuildDraft, ComputedSetActivation } from '../storage/builds';
 import type { EffectTemplateDef, InventoryItem } from '../types';
-import { Dialog } from './Dialog';
+import { EffectLink } from './EffectInfo';
 
 interface BuildEffectsDialogProps {
   initialStyle: 'samurai' | 'ninja';
@@ -30,18 +31,11 @@ export function BuildEffectsDialog({
   codexEffects,
   onClose,
 }: BuildEffectsDialogProps) {
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const [style, setStyle] = useState<'samurai' | 'ninja'>(initialStyle);
   const [weaponHand, setWeaponHand] = useState<'main_weapon' | 'sub_weapon'>('main_weapon');
   const [filterTab, setFilterTab] = useState<FilterTab>('all');
   const [query, setQuery] = useState('');
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
-
-  useLayoutEffect(() => {
-    const node = dialogRef.current!;
-    node.showModal();
-    return () => node.close();
-  }, []);
 
   const summary = useMemo(
     () =>
@@ -87,93 +81,70 @@ export function BuildEffectsDialog({
   ].filter(Boolean);
 
   return (
-    <Dialog
-      ref={dialogRef}
-      className="panel build-effects-dialog"
-      aria-labelledby="build-effects-title"
-      onDismiss={onClose}
-    >
+    <Dialog open hideCloseButton className="panel build-effects-dialog" ariaLabel="配装效果" onClose={onClose}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.75rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <h2 id="build-effects-title" style={{ margin: 0 }}>
             特殊效果一览
           </h2>
-          <span className="tag" data-tone="muted">
+          <Badge tone="neutral">
             {filtered.length} / {summary.entries.length} 项
-          </span>
+          </Badge>
         </div>
-        <button type="button" className="quiet sm" onClick={onClose} aria-label="关闭">
+        <Button size="sm" variant="ghost" onClick={onClose} aria-label="关闭">
           <X size={15} />
-        </button>
+        </Button>
       </div>
 
       <div className="build-effects-toolbar">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <div className="segmented" role="group" aria-label="切换风格">
-            <button
-              type="button"
-              aria-pressed={style === 'samurai'}
-              onClick={() => {
-                setStyle('samurai');
-                setExpandedKey(null);
-              }}
-            >
-              武士
-            </button>
-            <button
-              type="button"
-              aria-pressed={style === 'ninja'}
-              onClick={() => {
-                setStyle('ninja');
-                setExpandedKey(null);
-              }}
-            >
-              忍者
-            </button>
-          </div>
+          <SegmentedControl
+            size="sm"
+            ariaLabel="切换风格"
+            value={style}
+            onChange={next => {
+              setStyle(next);
+              setExpandedKey(null);
+            }}
+            options={[
+              { value: 'samurai', label: '武士' },
+              { value: 'ninja', label: '忍者' },
+            ]}
+          />
 
           {summary.hasSubWeapon && (
-            <div className="segmented" role="group" aria-label="当前手持武器">
-              <button
-                type="button"
-                aria-pressed={weaponHand === 'main_weapon'}
-                onClick={() => setWeaponHand('main_weapon')}
-              >
-                主武器
-              </button>
-              <button
-                type="button"
-                aria-pressed={weaponHand === 'sub_weapon'}
-                onClick={() => setWeaponHand('sub_weapon')}
-              >
-                副武器
-              </button>
-            </div>
+            <SegmentedControl
+              size="sm"
+              ariaLabel="当前手持武器"
+              value={weaponHand}
+              onChange={setWeaponHand}
+              options={[
+                { value: 'main_weapon', label: '主武器' },
+                { value: 'sub_weapon', label: '副武器' },
+              ]}
+            />
           )}
 
-          <div className="segmented" role="group" aria-label="筛选分类">
-            <button type="button" aria-pressed={filterTab === 'all'} onClick={() => setFilterTab('all')}>
-              全部
-            </button>
-            <button type="button" aria-pressed={filterTab === 'stacked'} onClick={() => setFilterTab('stacked')}>
-              多件叠加 ({stackedCount})
-            </button>
-            <button type="button" aria-pressed={filterTab === 'set'} onClick={() => setFilterTab('set')}>
-              套装加成 ({setCount})
-            </button>
-          </div>
+          <SegmentedControl
+            size="sm"
+            ariaLabel="筛选分类"
+            value={filterTab}
+            onChange={setFilterTab}
+            options={[
+              { value: 'all', label: '全部' },
+              { value: 'stacked', label: '多件叠加 (' + stackedCount + ')' },
+              { value: 'set', label: '套装加成 (' + setCount + ')' },
+            ]}
+          />
         </div>
 
-        <div style={{ position: 'relative', minWidth: 190, flex: '1 1 190px', maxWidth: 260 }}>
-          <Search
-            size={13}
-            style={{ position: 'absolute', left: 9, top: 10, color: 'var(--subtle)', pointerEvents: 'none' }}
-          />
-          <input
-            style={{ width: '100%', paddingLeft: 27 }}
+        <div style={{ minWidth: 190, flex: '1 1 190px', maxWidth: 260 }}>
+          <SearchInput
+            size="sm"
+            aria-label="搜索词条名或来源"
             placeholder="搜词条名或来源…"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={e => setQuery(e.target.value)}
           />
         </div>
       </div>
@@ -193,29 +164,39 @@ export function BuildEffectsDialog({
           filtered.map((entry) => {
             const isOpen = expandedKey === entry.key;
             const ethereal = entry.sources.every((src) => src.isEtherealBonus);
+            // 同名效果可能有不同倍率，混合来源时只在各自的来源行查阅。
+            const prefix = entry.sources[0].prefix;
+            const sameEffect = entry.sources.every(src => src.prefix === prefix);
             return (
               <div key={entry.key} className="affix-set-expandable">
-                <button
-                  type="button"
+                <div
                   className="affix-set-trigger build-effect-row-btn"
                   data-ethereal={ethereal || undefined}
                   title={ethereal ? '神宝套装额外效果预览，实际生效条件待核对' : undefined}
-                  aria-expanded={isOpen}
-                  onClick={() => setExpandedKey(isOpen ? null : entry.key)}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                    {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <button
+                      type="button"
+                      className="build-effect-toggle"
+                      aria-label={`${entry.name}的来源`}
+                      aria-expanded={isOpen}
+                      onClick={() => setExpandedKey(isOpen ? null : entry.key)}
+                    >
+                      {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    </button>
                     <span
                       className={entry.hasStar ? 'affix-star' : undefined}
                       style={{ fontSize: '0.84rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
                     >
                       {entry.hasStar ? '★ ' : ''}
-                      {entry.name}
+                      <EffectLink prefix={sameEffect ? prefix : undefined} value={entry.displayValue}>
+                        {entry.name}
+                      </EffectLink>
                     </span>
                     {entry.sources.length >= 2 && (
-                      <span className="tag" data-tone={entry.isNonStacking ? 'warning' : 'muted'}>
+                      <Badge tone={entry.isNonStacking ? 'warning' : 'neutral'}>
                         {entry.isNonStacking ? `不叠加 · ${entry.sources.length}处` : `×${entry.sources.length}`}
-                      </span>
+                      </Badge>
                     )}
                   </div>
                   <strong
@@ -228,14 +209,16 @@ export function BuildEffectsDialog({
                   >
                     {entry.displayValue}
                   </strong>
-                </button>
+                </div>
                 {isOpen && (
                   <div className="affix-set-tiers">
                     {entry.sources.map((src, idx) => (
                       <div key={idx} className="build-effect-source-row" data-ethereal={src.isEtherealBonus || undefined}>
                         <span style={{ color: src.isSetBonus ? 'var(--success-ink)' : 'var(--muted)' }}>
-                          {src.sourceLabel}
-                          {!src.isSetBonus && src.itemName ? ` · ${src.itemName}` : ''}
+                          <EffectLink prefix={src.prefix} value={src.formattedValue}>
+                            {src.sourceLabel}
+                            {!src.isSetBonus && src.itemName ? ` · ${src.itemName}` : ''}
+                          </EffectLink>
                         </span>
                         <span
                           style={{

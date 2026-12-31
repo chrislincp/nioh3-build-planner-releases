@@ -34,6 +34,26 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
+export function diagnostic(event: string) {
+  if (isTauriRuntime()) void invoke('diagnostic_event', { event }).catch(() => {});
+}
+
+export function previousPanic() {
+  return isTauriRuntime() ? invoke<boolean>('previous_panic').catch(() => false) : Promise.resolve(false);
+}
+
+async function tracePlanner<T>(event: string, task: Promise<T>, hasRoute?: (result: T) => boolean) {
+  diagnostic(event);
+  try {
+    const result = await task;
+    if (hasRoute) diagnostic(hasRoute(result) ? '找到路线' : '未返回路线');
+    return result;
+  } catch (error) {
+    diagnostic(hasRoute ? '规划失败' : '候选读取失败');
+    throw error;
+  }
+}
+
 export async function autoDetectPaths(): Promise<DetectedPaths> {
   if (!isTauriRuntime()) {
     return {
@@ -132,7 +152,7 @@ export async function inspectScrollPlanner(
   if (!isTauriRuntime()) {
     throw new Error('绘卷洗词条规划需要桌面端运行环境。');
   }
-  return invoke<ScrollInspectPayload>('inspect_scroll_planner', { item });
+  return tracePlanner('打开绘卷观星', invoke<ScrollInspectPayload>('inspect_scroll_planner', { item }));
 }
 
 export async function planScrollRoute(
@@ -142,7 +162,9 @@ export async function planScrollRoute(
   if (!isTauriRuntime()) {
     throw new Error('绘卷洗词条规划需要桌面端运行环境。');
   }
-  return invoke<ScrollPlanResponse>('plan_scroll_route_cmd', { item, request });
+  return tracePlanner('计算绘卷路线',
+    invoke<ScrollPlanResponse>('plan_scroll_route_cmd', { item, request }),
+    result => result.routes.length > 0);
 }
 
 export async function cancelScrollPlan(): Promise<void> {
@@ -156,7 +178,7 @@ export async function inspectSoulCorePlanner(
   if (!isTauriRuntime()) {
     throw new Error('魂核洗词条规划需要桌面端运行环境。');
   }
-  return invoke<SoulCoreInspectPayload>('inspect_soul_core_planner', { item });
+  return tracePlanner('打开魂核观星', invoke<SoulCoreInspectPayload>('inspect_soul_core_planner', { item }));
 }
 
 export async function planSoulCoreRoute(
@@ -166,7 +188,9 @@ export async function planSoulCoreRoute(
   if (!isTauriRuntime()) {
     throw new Error('魂核洗词条规划需要桌面端运行环境。');
   }
-  return invoke<SoulCorePlanResponse>('plan_soul_core_route_cmd', { item, request });
+  return tracePlanner('计算魂核路线',
+    invoke<SoulCorePlanResponse>('plan_soul_core_route_cmd', { item, request }),
+    result => result.routes.length > 0);
 }
 
 export async function cancelSoulCorePlan(): Promise<void> {
@@ -180,7 +204,7 @@ export async function inspectEquipmentPlanner(
   if (!isTauriRuntime()) {
     throw new Error('装备洗词条规划需要桌面端运行环境。');
   }
-  return invoke<EquipmentInspectPayload>('inspect_equipment_planner', { item });
+  return tracePlanner('打开装备观星', invoke<EquipmentInspectPayload>('inspect_equipment_planner', { item }));
 }
 
 export async function planEquipmentGraceRoute(
@@ -190,7 +214,9 @@ export async function planEquipmentGraceRoute(
   if (!isTauriRuntime()) {
     throw new Error('装备洗词条规划需要桌面端运行环境。');
   }
-  return invoke<EquipmentGracePlanResponse>('plan_equipment_grace_route_cmd', { item, request });
+  return tracePlanner('计算装备恩宠路线',
+    invoke<EquipmentGracePlanResponse>('plan_equipment_grace_route_cmd', { item, request }),
+    result => result.moves.length > 0);
 }
 
 export async function cancelEquipmentPlan(): Promise<void> {
@@ -217,4 +243,9 @@ export function refreshCompatibility() {
     message: string;
     session: { scope: string; snapshot: SaveSnapshot; compatibility: CompatibilityReport } | null;
   }>('refresh_compatibility');
+}
+
+export async function buildTemperLimits() {
+  if (!isTauriRuntime()) return {};
+  return invoke<Record<string, number>>('build_temper_limits');
 }

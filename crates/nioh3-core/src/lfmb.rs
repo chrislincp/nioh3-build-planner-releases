@@ -143,36 +143,51 @@ pub struct EffectTemplateDef {
     pub set_id: u32,
 }
 
-impl EffectTemplateDef {
-    fn format_set_bonus(&self, raw: u32) -> String {
-        match self.prefix {
-            // 弁才天的防守技艺、累积次数持续、敏捷才艺在组合效果页只显示名称。
-            5469 | 37653 | 30232 if self.fmt.is_empty() => String::new(),
-            _ => self.format_value(raw),
+// [329] +0x38/+0x3C are ordered text keys, distinct from numeric fmt parameters.
+// Numbered arguments can be reordered. Missing keys must not shift the second slot.
+fn resolve_statuses(text: &mut String, statuses: &[Option<String>; 2], quote: bool) {
+    let numbered = text.contains("{0}") || text.contains("{1}");
+    let quote = quote && !text.contains("“{");
+    for (index, status) in statuses.iter().enumerate() {
+        let Some(status) = status else {
+            if numbered {
+                continue;
+            }
+            break;
+        };
+        let value = if quote {
+            format!("“{status}”")
+        } else {
+            status.clone()
+        };
+        if numbered {
+            *text = text.replace(&format!("{{{index}}}"), &value);
+        } else if text.contains("{}") {
+            *text = text.replacen("{}", &value, 1);
         }
+    }
+}
+
+impl EffectTemplateDef {
+    pub(crate) fn is_additive_format(&self) -> bool {
+        self.fmt.contains("{}") && !is_graded_prefix(self.prefix)
     }
 
     pub fn format_value(&self, raw: u32) -> String {
-        // Empty and "{}" templates also occur on flat values, timers and flags.
-        // Only interpret the raw value as a grade for known parameter IDs.
-        if self.set_id == 0 && matches!(self.fmt.as_str(), "" | "{}") {
-            if let Some(grade) = effect_grade(self.prefix, raw) {
-                return grade.to_owned();
-            }
+        if self.set_id == 0 && is_graded_prefix(self.prefix) {
+            return effect_grade(self.prefix, raw).unwrap_or_default().to_owned();
         }
         GameCatalog::format_effect_value(&self.fmt, raw)
     }
 }
 
-fn effect_grade(prefix: u16, raw: u32) -> Option<&'static str> {
-    const GRADES: [&str; 18] = [
-        "D-", "D", "D+", "C-", "C", "C+", "B-", "B", "B+",
-        "A-", "A", "A+", "AA-", "AA", "AA+", "AAA-", "AAA", "AAA+",
-    ];
+fn is_graded_prefix(prefix: u16) -> bool {
     const GRADED_PREFIXES: &[u16] = &[
+        // 梦想一刀 2 件「以琢技攻击恢复体力」实机显示 D，优先于表里的百分比格式。
+        9082,
         // 对伤害的反映、伤害反映、武技伤害反映
         13472, 2578, 33789, 28544, 8353, 18634, 39367,
-        52558, 42523, 55555, 46757, 3643, 59164, 44605, 62154,
+        52558, 42523, 55555, 46757, 3643, 44605, 62154,
         55371, 44444, 35351, 18208, 9854, 2631, 55140, 49844,
         // 攻击、防御、体力、精力、幸运、术力等反映
         13284, 893, 22025, 49164, 6479, 32811, 35223, 53829,
@@ -189,7 +204,7 @@ fn effect_grade(prefix: u16, raw: u32) -> Option<&'static str> {
         38446, 42067, 1908, 26789, 58839, 18270, 2294, 6598,
         54725, 35330, 20082, 58755, 37922, 63847, 58057, 18370,
         26291, 16530, 26005, 53043, 24885, 33189, 51138, 47504,
-        48156, 40620, 38228, 24275, 47840, 2241, 62039,
+        40620, 38228, 24275, 47840, 2241, 62039,
         // 不易被敌人发现、对妖/对人战术、绝妙追杀、连续攻击精力伤害增加
         21164, 19584, 57151, 57134, 8961,
         // 幻术伤害（技）、守护灵技伤害（咒）、毒异常状态累积（灵力）、发扬阴阳术
@@ -199,16 +214,23 @@ fn effect_grade(prefix: u16, raw: u32) -> Option<&'static str> {
         11375, 8250, 17319, 58303, 54837, 32478, 7299, 11958, 12288,
         45823, 32532, 61864, 59536, 34075, 41344,
     ];
-    // 超出常规档位的特例。狱卒鬼（焦热）实测火属性 19 为 AAA+，
-    // 同类水、雷、风及 20 沿用该上限，其他计数型词条不截断。
+    GRADED_PREFIXES.contains(&prefix)
+}
+
+fn effect_grade(prefix: u16, raw: u32) -> Option<&'static str> {
+    const GRADES: [&str; 18] = [
+        "D-", "D", "D+", "C-", "C", "C+", "B-", "B", "B+",
+        "A-", "A", "A+", "AA-", "AA", "AA+", "AAA-", "AAA", "AAA+",
+    ];
+    // 只对评级词条中已知的超上限取值显示 AAA+。装备、魂核与绘卷的取值见 VALIDATION.md。
     if matches!(
         (prefix, raw),
-        (18370, 25) | (39520, 20) | (24275 | 38228 | 47840 | 2241, 19 | 20)
+        (18370, 25) | (39520, 20) | (46757, 18) | (53043, 18..=20) | (58516, 18..=21)
+            | (24275 | 38228 | 47840 | 2241 | 37922 | 58755 | 63847 | 58057, 18..=21)
     ) {
         return Some("AAA+");
     }
-    let grade = *GRADES.get(raw as usize)?;
-    GRADED_PREFIXES.contains(&prefix).then_some(grade)
+    GRADES.get(raw as usize).copied()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,8 +282,20 @@ pub struct SoulCoreDef {
     pub magic_requirements: [u16; 2],
 }
 
+/// Direct references in [1094]. The second effect can be a benefit or a penalty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillEffects {
+    pub id: u32,
+    pub name: String,
+    pub style: Option<StyleKind>,
+    pub primary: u16,
+    pub secondary: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameCatalog {
+    #[serde(default)]
+    pub skill_effects: Vec<SkillEffects>,
     pub source: String,
     pub items: HashMap<u16, ItemDef>,
     #[serde(default)]
@@ -278,6 +312,7 @@ impl GameCatalog {
     pub fn empty(source: impl Into<String>) -> Self {
         Self {
             source: source.into(),
+            skill_effects: Vec::new(),
             items: HashMap::new(),
             soul_cores: HashMap::new(),
             effect_templates: HashMap::new(),
@@ -305,20 +340,57 @@ impl GameCatalog {
     }
 
     /// Deserialize a catalog from a gzip-compressed JSON blob.
-    pub fn from_compressed_json(bytes: &[u8]) -> Result<Self, CatalogError> {
+    fn decode_catalog(bytes: &[u8]) -> Result<Self, CatalogError> {
         let mut dec = GzDecoder::new(bytes);
         let mut raw = Vec::new();
-        dec.read_to_end(&mut raw).map_err(|e| CatalogError::Decompress {
-            archive: "embedded_catalog".into(),
-            index: 0,
-            message: e.to_string(),
-        })?;
-        let mut catalog: Self = serde_json::from_slice(&raw)
-            .map_err(|e| CatalogError::MissingTable(format!("parse embedded catalog: {e}")))?;
+        dec.read_to_end(&mut raw)
+            .map_err(|e| CatalogError::Decompress {
+                archive: "embedded_catalog".into(),
+                index: 0,
+                message: e.to_string(),
+            })?;
+        serde_json::from_slice(&raw)
+            .map_err(|e| CatalogError::MissingTable(format!("parse embedded catalog: {e}")))
+    }
+
+    pub fn from_compressed_json(bytes: &[u8]) -> Result<Self, CatalogError> {
+        let mut catalog = Self::decode_catalog(bytes)?;
+        // Pre-skill exports kept unresolved status slots. Only restore missing text
+        // from the exact same offline build, never from another installation.
+        if catalog.skill_effects.is_empty() {
+            let bundled: Option<&[u8]> = match catalog.source.as_str() {
+                "embedded_offline:v3.0.2.0-build27435997-zhCN" => {
+                    Some(include_bytes!("../data/catalog_zh_v3020.json.gz"))
+                }
+                "embedded_offline:v3.1.1.0-build27649325-zhCN" => {
+                    Some(include_bytes!("../data/catalog_zh_v3110.json.gz"))
+                }
+                _ => None,
+            };
+            if let Some(bytes) = bundled {
+                let reference = Self::decode_catalog(bytes)?;
+                for (prefix, template) in &mut catalog.effect_templates {
+                    if let Some(current) = reference.effect_templates.get(prefix) {
+                        if template.name.contains('{') {
+                            template.name.clone_from(&current.name);
+                        }
+                        if template.desc.contains('{')
+                            || matches!(template.desc.as_str(), "Dammy的说明" | "备用")
+                        {
+                            template.desc.clone_from(&current.desc);
+                        }
+                    }
+                }
+                catalog.skill_effects = reference.skill_effects;
+            }
+        }
         // The bundled catalog caches display strings from the original export.
         for bonus in catalog.sets.iter_mut().flat_map(|set| &mut set.bonuses) {
             if let Some(template) = catalog.effect_templates.get(&bonus.prefix) {
-                bonus.formatted = template.format_set_bonus(bonus.raw_value);
+                if bonus.name.contains('{') && !template.name.contains('{') {
+                    bonus.name.clone_from(&template.name);
+                }
+                bonus.formatted = template.format_value(bonus.raw_value);
             }
         }
         Ok(catalog)
@@ -351,7 +423,11 @@ impl GameCatalog {
     }
 
     pub fn format_effect_value(fmt: &str, raw_val: u32) -> String {
-        if fmt.is_empty() || fmt == "{}" {
+        // 空格式的内部参数不出现在游戏数值栏。显式 "{}" 仍用于回血等整数。
+        if fmt.is_empty() {
+            return String::new();
+        }
+        if fmt == "{}" {
             if raw_val == 0 {
                 return String::new();
             }
@@ -705,6 +781,78 @@ fn target_name_keys(raw: &[u8], stride: usize, id: usize, key: usize) -> HashMap
         .collect()
 }
 
+fn read_skill_effects(
+    skills: &[u8],
+    trees: &[u8],
+    zh: &HashMap<u32, String>,
+    templates: &mut HashMap<u16, EffectTemplateDef>,
+) -> Vec<SkillEffects> {
+    // [351] and [1094] are not in the same order. Join on the skill ID.
+    let mut styles = HashMap::new();
+    if trees.len() >= 8 {
+        for row in trees[8..]
+            .chunks_exact(0xC4)
+            .take(u32_le(trees, 4) as usize)
+        {
+            let style = match row[0xAC] {
+                21 => StyleKind::Samurai,
+                22 => StyleKind::Ninja,
+                23 => StyleKind::Shared,
+                _ => continue,
+            };
+            styles.insert(u32_le(row, 0x18), style);
+        }
+    }
+    let mut out = Vec::new();
+    if skills.len() < 8 {
+        return out;
+    }
+    for row in skills[8..]
+        .chunks_exact(0x94)
+        .take(u32_le(skills, 4) as usize)
+    {
+        let id = u32_le(row, 0);
+        let [primary, secondary] = [0x40, 0x4C].map(|offset| {
+            u16::try_from(u32_le(row, offset))
+                .ok()
+                .filter(|p| templates.contains_key(p))
+                .unwrap_or_default()
+        });
+        if id == 0 || (primary == 0 && secondary == 0) {
+            continue;
+        }
+        let Some(raw_name) = zh.get(&u32_le(row, 0x0C)) else {
+            continue;
+        };
+        let name = clean_game_text(raw_name);
+        if name.is_empty() || name == "备用" || name.contains("DUMMY") || name.contains('{') {
+            continue;
+        }
+        // The generic template has no action target. The referring skill supplies it.
+        if primary == 60860 {
+            let template = templates.get_mut(&primary).unwrap();
+            if template.name == "精力消耗减少{}" && template.desc == "Dammy的说明" {
+                if let Some(desc) = zh
+                    .get(&u32_le(row, 0x18))
+                    .map(|s| clean_game_text(s))
+                    .filter(|s| !s.is_empty() && !s.contains('{'))
+                {
+                    template.name = format!("精力消耗减少（{name}）");
+                    template.desc = desc;
+                }
+            }
+        }
+        out.push(SkillEffects {
+            id,
+            name,
+            style: styles.get(&id).copied(),
+            primary,
+            secondary,
+        });
+    }
+    out
+}
+
 // [329] may supply literal text or one typed reference. The ID spaces overlap.
 fn effect_target(
     row: &[u8],
@@ -795,7 +943,8 @@ fn build_catalog_from_tables(
     let raw901 = &required(901)?;
     let raw273 = &required(273)?;
     // Older partial extracts can still load with explicit unresolved target IDs.
-    let skills = target_name_keys(&read(1094)?.unwrap_or_default(), 0x94, 0, 0x0C);
+    let raw_skills = read(1094)?.unwrap_or_default();
+    let skills = target_name_keys(&raw_skills, 0x94, 0, 0x0C);
     let weapons = target_name_keys(&read(1178)?.unwrap_or_default(), 0x80, 0x18, 0x1C);
 
     // 1. Yokai names (a03[216], stride 0x54)
@@ -1002,7 +1151,36 @@ fn build_catalog_from_tables(
                 name = name.replacen("{}", &sub, 1);
             }
         }
-        let desc = zh.get(&dkey).map(|s| clean_game_text(s)).unwrap_or_default();
+        let mut desc = zh
+            .get(&dkey)
+            .map(|s| clean_game_text(s))
+            .unwrap_or_default();
+        // Some generic descriptions are marked unused. The skill description in
+        // +0x40 can still explain the direction, independent of the rolled value.
+        if desc == "备用" && !name.is_empty() && name != "备用" {
+            let key = u32_le(raw329, base + 0x40);
+            if let Some(raw) = zh.get(&key).filter(|_| key != 0) {
+                let skill_desc = clean_game_text(raw).replace("{}。", "。");
+                if !skill_desc.is_empty() && !skill_desc.contains('{') {
+                    desc = skill_desc;
+                }
+            }
+        }
+        if desc.contains('{') || name.contains("{0}") || name.contains("{1}") {
+            let statuses = [0x38, 0x3C].map(|offset| {
+                let key = u32_le(raw329, base + offset);
+                zh.get(&key)
+                    .map(|s| clean_game_text(s))
+                    .filter(|s| key != 0 && !s.is_empty() && s != "备用")
+            });
+            if name.contains("{0}") || name.contains("{1}") {
+                resolve_statuses(&mut name, &statuses, false);
+                name = name
+                    .replace("{0}", "【状态待核对】")
+                    .replace("{1}", "【状态待核对】");
+            }
+            resolve_statuses(&mut desc, &statuses, true);
+        }
         let fmt = zh.get(&fkey).map(|s| clean_game_text(s)).unwrap_or_default();
         effect_templates.insert(
             pref,
@@ -1015,6 +1193,13 @@ fn build_catalog_from_tables(
             },
         );
     }
+
+    let skill_effects = read_skill_effects(
+        &raw_skills,
+        &read(351)?.unwrap_or_default(),
+        zh,
+        &mut effect_templates,
+    );
 
     // 5. Set bonuses & Graces (a03[273], stride 0xDC)
     let cnt273 = u32_le(raw273, 4) as usize;
@@ -1047,9 +1232,9 @@ fn build_catalog_from_tables(
             let (bname, formatted) = match effect_templates.get(&bpref) {
                 Some(btpl) if btpl.name.contains("{}") => (
                     format!("{}【词条 {bpref} 待核对】", btpl.name),
-                    btpl.format_set_bonus(bval),
+                    btpl.format_value(bval),
                 ),
-                Some(btpl) => (btpl.name.clone(), btpl.format_set_bonus(bval)),
+                Some(btpl) => (btpl.name.clone(), btpl.format_value(bval)),
                 None => (format!("0x{bpref:04X}"), bval.to_string()),
             };
             bonuses.push(SetTierBonus {
@@ -1073,6 +1258,7 @@ fn build_catalog_from_tables(
 
     Ok(GameCatalog {
         source,
+        skill_effects,
         items,
         soul_cores,
         effect_templates,
@@ -1132,6 +1318,84 @@ mod tests {
         assert_eq!(catalog.items[&2].style_hint, Some(StyleKind::Ninja));
         assert_eq!(catalog.items[&3].style_hint, Some(StyleKind::Ninja));
         assert_eq!(catalog.items[&4].style_hint, None);
+    }
+
+    #[test]
+    fn raw_skill_slots_and_status_text_follow_ids_not_names_or_values() {
+        let mut skills = vec![0; 8 + 3 * 0x94];
+        let mut trees = vec![0; 8 + 0xC4];
+        let mut templates = vec![0; 8 + 2 * 0x70];
+        let set = |table: &mut Vec<u8>, offset: usize, value: u32| {
+            table[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        skills[4] = 3;
+        trees[4] = 1;
+        templates[4] = 2;
+        for (j, key) in [1, 0, 2].into_iter().enumerate() {
+            let start = 8 + j * 0x94;
+            set(&mut skills, start, 10 + j as u32);
+            set(&mut skills, start + 12, key);
+            set(&mut skills, start + 0x40, 80);
+            set(&mut skills, start + 0x4C, 81);
+        }
+        set(&mut trees, 8 + 0x18, 10);
+        trees[8 + 0xAC] = 22;
+        for j in 0..2 {
+            let start = 8 + j * 0x70;
+            set(&mut templates, start + 12, 80 + j as u32);
+            set(&mut templates, start + 0x2C, 3);
+            set(&mut templates, start + 0x30, 4 + j as u32);
+            set(&mut templates, start + 0x38, 6);
+            set(&mut templates, start + 0x3C, 7);
+            set(&mut templates, start + 0x34, 8);
+        }
+        let zh = HashMap::from([
+            (1, "示例技能".into()),
+            (2, "SKILL NAME DUMMY".into()),
+            (3, "同名".into()),
+            (4, "先{1}再{0}".into()),
+            (5, "先{}再{}".into()),
+            (6, "甲".into()),
+            (7, "乙".into()),
+            (8, "+{}<dot>{}%".into()),
+        ]);
+        let cat = build_catalog_from_tables("test".into(), &zh, |idx| {
+            Ok(Some(match idx {
+                351 => trees.clone(),
+                1094 => skills.clone(),
+                329 => templates.clone(),
+                _ => vec![0; 8],
+            }))
+        })
+        .unwrap();
+        assert_eq!(cat.skill_effects.len(), 1);
+        let skill = &cat.skill_effects[0];
+        assert_eq!((skill.primary, skill.secondary), (80, 81));
+        assert_eq!(skill.style, Some(StyleKind::Ninja));
+        assert_eq!(cat.effect_templates[&80].desc, "先“乙”再“甲”");
+        assert_eq!(cat.effect_templates[&81].desc, "先“甲”再“乙”");
+        assert_eq!(cat.effect_templates[&81].fmt, "+{}<dot>{}%");
+        let mut missing = "先{}再{}".to_string();
+        resolve_statuses(&mut missing, &[None, Some("乙".into())], true);
+        assert_eq!(missing, "先{}再{}");
+    }
+
+    #[test]
+    fn old_offline_exports_recover_only_the_matching_build_text() {
+        let mut cat = GameCatalog::load_embedded_default().unwrap();
+        cat.skill_effects.clear();
+        cat.effect_templates.get_mut(&49557).unwrap().desc = "备用".into();
+        cat.effect_templates.get_mut(&50021).unwrap().desc = "先{}再{}".into();
+        let restored =
+            GameCatalog::from_compressed_json(&cat.to_compressed_json().unwrap()).unwrap();
+        assert!(restored.effect_templates[&50021].desc.contains("琢技加速"));
+        assert!(restored.effect_templates[&49557].desc.contains("计量槽消耗量增加"));
+        assert!(!restored.skill_effects.is_empty());
+        cat.source = "other".into();
+        let other = GameCatalog::from_compressed_json(&cat.to_compressed_json().unwrap()).unwrap();
+        assert_eq!(other.effect_templates[&50021].desc, "先{}再{}");
+        assert_eq!(other.effect_templates[&49557].desc, "备用");
+        assert!(other.skill_effects.is_empty());
     }
 
     #[test]

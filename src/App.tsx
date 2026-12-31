@@ -1,3 +1,7 @@
+import {
+  AppShell, Badge, Button, CommandPalette, Dialog, Kbd, NavGroup, NavItem, SegmentedControl,
+  Sidebar, SidebarFooter, SidebarHeader, Spinner, type CommandItem,
+} from '@chrislincp/air-ui';
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import appIconDarkUrl from './assets/app-icon-dark.png';
 import appIconLightUrl from './assets/app-icon-light.png';
@@ -8,7 +12,7 @@ import {
   History,
   Home,
   Layers,
-  LoaderCircle,
+  MessageSquare,
   RefreshCw,
   RotateCcw,
   Save,
@@ -18,12 +22,17 @@ import {
 } from 'lucide-react';
 import { SaveSessionDialog, SaveTarget, saveKind, type SessionAction } from './components/SaveSessionDialog';
 import { lastSavePath, startupPaths, rememberSave, saveCandidates, savePathKey, levelLabel, templatesKey, readTemplates, importableTemplates } from './storage/saveSessions';
-import { Dialog } from './components/Dialog';
+import { StagedPreview } from './components/StagedPreview';
 import { CompatibilityBadge } from './components/CompatibilityBadge';
+import { pages, prepareFeedback, sendFeedback, type FeedbackDraft } from './feedback';
+import { FeedbackDialog } from './components/FeedbackDialog';
+import { FeedbackEntry } from './components/PlannerFeedback';
 import { DesktopUpdates } from './components/DesktopUpdates';
-import { nativeCapacity, NATIVE_SET_LIMIT, type BuildLibrary } from './storage/builds';
+import { itemIdentity, nativeCapacity, NATIVE_SET_LIMIT, type BuildLibrary } from './storage/builds';
 import {
   applyStagedEdits,
+  diagnostic,
+  previousPanic,
   autoDetectPaths,
   checkGameStatus,
   closeSessionBackend,
@@ -40,10 +49,15 @@ import {
 } from './api';
 import { BuildWorkshopView } from './components/BuildWorkshopView';
 import { CodexView } from './components/CodexView';
-import { CommandPalette, type CommandItem } from './components/CommandPalette';
+import { PlannerWarnings } from './components/PlannerWarning';
+import { EffectInfoProvider } from './components/EffectInfo';
 import type { WarehouseTemplate } from './components/warehouseFilters';
 import { QuickCleanupDialog } from './components/QuickCleanupDialog';
-import { bulkUnlockProtection, cleanupReferences } from './storage/cleanup';
+import { CleanupNextDialog } from './components/cleanupNext/CleanupNextDialog';
+import { acceptReview, type CleanupReview } from './storage/cleanupReview';
+import { createEquipmentStyle } from './components/useEquipmentStyle';
+import { cleanupStillValid, reconcileCleanup, type CleanupRequest } from './storage/cleanupStage';
+import { checkCleanupLocks, bulkUnlockProtection, cleanupReferences } from './storage/cleanup';
 import { WarehouseView } from './components/WarehouseView';
 import {
   applyResolvedTheme,
@@ -72,6 +86,7 @@ import type {
 
 type PageId = 'workbench' | 'warehouse' | 'builds' | 'codex';
 
+const showLegacyCleanup = false;
 const nativeLabels = { create: '新增', overwrite: '覆盖', rename: '重命名' };
 const isMacPlatform = typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
 
@@ -121,7 +136,6 @@ export default function App() {
   const [scope, setScope] = useState<TemplateScope>('equipment');
   const [loadingMessage, setLoadingMessage] = useState('');
   const loading = Boolean(loadingMessage);
-  const loadingDialogRef = useRef<HTMLDialogElement>(null);
   const isMountedRef = useRef(true);
   const startupStartedRef = useRef(false);
   const [startupReady, setStartupReady] = useState(false);
@@ -164,7 +178,28 @@ export default function App() {
   const [externalChange, setExternalChange] = useState<SaveChangedEvent | null>(null);
 
   // Local staged edits (zero disk writes until user clicks 「写入存档」!)
-  const [cleanupOpen, setCleanupOpen] = useState(false);
+  const [cleanupOpen, setCleanupOpen] = useState<boolean | 'next'>(false);
+  const [feedback, setFeedback] = useState<FeedbackDraft>();
+  const [preparing, setPreparing] = useState(false);
+  const [panic, setPanic] = useState(false);
+  useEffect(() => { void previousPanic().then(setPanic); }, []);
+  useEffect(() => { diagnostic('打开' + pages[page]); }, [page]);
+  useEffect(() => { if (cleanupOpen) diagnostic('打开快速清理'); }, [cleanupOpen]);
+  const openFeedback = async (module: string, context?: string) => {
+    if (feedback || preparing) return;
+    setPreparing(true);
+    const difficulty = payload?.snapshot.temper_context?.difficulty;
+    try {
+      setFeedback(await prepareFeedback(payload, module,
+        context && difficulty ? '当前周目　' + difficulty + '\n' + context : context));
+      setPanic(false);
+    } catch {
+      setNotice({ text: '无法准备反馈信息，请稍后重试。', error: true });
+    } finally {
+      setPreparing(false);
+    }
+  };
+  const feedbackSave = externalChange ? undefined : feedback?.preview.save;
   const [codexGraceFilter, setCodexGraceFilter] = useState<{ name: string; token: number } | null>(null);
   const [codexEnhancedArtFilter, setCodexEnhancedArtFilter] = useState<{
     weaponCategory: string;
@@ -178,15 +213,12 @@ export default function App() {
   const [stagedDeleteNativeSets, setStagedDeleteNativeSets] = useState<number[]>([]);
 
   // Unified Commit Dialog state
-  const [showAllChanges, setShowAllChanges] = useState(false);
   const [commitDialogOpen, setCommitDialogOpen] = useState(false);
   const [commitGameStatus, setCommitGameStatus] = useState<GameStatusPayload | null>(null);
-  const commitDialogRef = useRef<HTMLDialogElement>(null);
 
   // Rollback confirmation dialog state
   const [rollbackTarget, setRollbackTarget] = useState<BackupMeta | null>(null);
   const [rollbackGameStatus, setRollbackGameStatus] = useState<GameStatusPayload | null>(null);
-  const rollbackDialogRef = useRef<HTMLDialogElement>(null);
 
   const updateThemePreference = useCallback((next: ThemePreference) => {
     setThemePreference(next);
@@ -206,13 +238,6 @@ export default function App() {
       applyResolvedTheme(nextResolved);
     });
   }, [themePreference]);
-
-  useLayoutEffect(() => {
-    if (!loading) return;
-    const dialog = loadingDialogRef.current!;
-    dialog.showModal();
-    return () => dialog.close();
-  }, [loading]);
 
   useEffect(() => {
     if (!notice || notice.error) return;
@@ -309,6 +334,7 @@ export default function App() {
         text: `${mode === 'auto' ? '已自动加载' : mode === 'reload' ? '已刷新' : '已加载'}${label} · ${res.snapshot.stats.total_items} 件物品`,
       });
     } catch (e) {
+      diagnostic('存档加载失败');
       if (mode === 'auto' && !binding) throw e;
       setNotice({ text: `未切换存档，${String(e)}`, error: true });
     } finally {
@@ -365,6 +391,7 @@ export default function App() {
     const changed = ev.sha256 !== payload.snapshot.fingerprint_sha256;
     setExternalChange(changed ? ev : null);
     if (changed) {
+      diagnostic('检测到外部存档变化');
       setCommitDialogOpen(false);
       setRollbackTarget(null);
       setCleanupOpen(false);
@@ -389,24 +416,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const dlg = rollbackDialogRef.current;
-    if (!dlg) return;
-    if (rollbackTarget && !dlg.open) {
-      dlg.showModal();
-      checkGameStatus().then(setRollbackGameStatus).catch(() => {});
-    }
-    if (!rollbackTarget && dlg.open) dlg.close();
+    if (rollbackTarget) checkGameStatus().then(setRollbackGameStatus).catch(() => {});
   }, [rollbackTarget]);
 
   useEffect(() => {
-    const dlg = commitDialogRef.current;
-    if (!dlg) return;
-    if (commitDialogOpen && !dlg.open) {
-      setShowAllChanges(false);
-      dlg.showModal();
-      checkGameStatus().then(setCommitGameStatus).catch(() => {});
-    }
-    if (!commitDialogOpen && dlg.open) dlg.close();
+    if (commitDialogOpen) checkGameStatus().then(setCommitGameStatus).catch(() => {});
   }, [commitDialogOpen]);
 
   const handleTemplatesChange = useCallback((next: WarehouseTemplate[]) => {
@@ -554,12 +568,15 @@ export default function App() {
     );
   }, [nativeEdits, payload]);
 
+  const liveLibrary = workshopSession?.token === workshopSessionToken && workshopSession.scope === saveScope
+    ? workshopSession.library : undefined;
+
   // Local staging handlers (instant, zero disk writes!)
   const handleStageLocks = useCallback(
     (targets: InventoryItem[], setLocked: boolean, bulk = false, workshop?: string) => {
       if (!payload?.snapshot.capabilities.write_lock_enabled) return;
       const batch = !setLocked && (bulk || targets.length > 1 || stagedUnlocks.size > 0);
-      const refs = setLocked ? null : cleanupReferences(payload.save_scope, nativeEdits);
+      const refs = setLocked ? null : cleanupReferences(payload.save_scope, nativeEdits, liveLibrary, payload.snapshot.items);
       if ((!setLocked && !refs) || (batch && !payload.snapshot.capabilities.bulk_unlock_enabled)) {
         setNotice({ text: '当前存档不可批量解锁或无法核对本地配装。', error: true });
         return;
@@ -568,10 +585,19 @@ export default function App() {
       let skipped = 0;
       for (const it of targets) {
         const orig = originalByUid.get(it.uid);
-        if (!orig || orig.has_unknown_fields || it.location === 'scrolls') continue;
+        if (!orig || orig.has_unknown_fields || it.kind === 'scroll' || itemIdentity(orig) !== itemIdentity(it)) {
+          skipped++;
+          continue;
+        }
+        // 重复暂存同一操作时保留清理记录中的身份及补锁依赖。
+        if (next[it.uid]?.locked === setLocked) {
+          // 直接指定锁定后，不再随快速清理规则变化。
+          if (setLocked && next[it.uid].cleanup) next[it.uid] = { locked: true, workshop, identity: itemIdentity(orig) };
+          continue;
+        }
         if (orig.locked === setLocked) delete next[it.uid];
         else if (refs && bulkUnlockProtection(orig, refs)) skipped++;
-        else next[it.uid] = { locked: setLocked, workshop, bulk: batch };
+        else next[it.uid] = { locked: setLocked, workshop, bulk: batch, identity: itemIdentity(orig) };
       }
       if (refs && [...stagedUnlocks].some(uid => {
         const item = originalByUid.get(uid);
@@ -580,29 +606,41 @@ export default function App() {
         setNotice({ text: '暂存的解锁物品已被配装引用，请撤销后重新选择。', error: true });
         return;
       }
+      if (!setLocked && !checkCleanupLocks(payload.snapshot.items, next)) {
+        setNotice({ text: '这件装备是清理时的保留件，请到写入清单中撤销关联操作。', error: true });
+        return;
+      }
       setStagedLocks(next);
-      if (skipped) setNotice({ text: `已跳过 ${skipped} 件使用中或被配装引用的物品。` });
+      if (skipped) setNotice({ text: `已跳过 ${skipped} 件受保护或身份不符的物品。` });
     },
-    [originalByUid, payload, stagedLocks, stagedUnlocks, nativeEdits],
+    [originalByUid, payload, stagedLocks, stagedUnlocks, nativeEdits, liveLibrary],
   );
 
-  const stageCleanup = (lock: InventoryItem[], unlock: InventoryItem[]) => {
+  const stageReviewedCleanup = (review: CleanupReview) => {
+    if (!payload?.snapshot.capabilities.write_lock_enabled || externalChange || loading) return false;
+    const { items, native_sets, capabilities } = payload.snapshot;
+    const references = cleanupReferences(payload.save_scope, nativeEdits, liveLibrary, items);
+    if (!references) return false;
+    const result = acceptReview({
+      scope: payload.save_scope, items, locks: stagedLocks, transfers: stagedTransfers, references,
+      getStyle: createEquipmentStyle(items, native_sets), bulkEnabled: capabilities.bulk_unlock_enabled,
+    }, review);
+    if (!result) return false;
+    setStagedLocks(result.next);
+    return true;
+  };
+
+  const stageCleanup = (request: CleanupRequest) => {
     if (!payload?.snapshot.capabilities.write_lock_enabled || externalChange) return;
-    const next = { ...stagedLocks };
-    for (const item of lock) {
-      const orig = originalByUid.get(item.uid);
-      if (!orig || orig.has_unknown_fields || orig.location === 'scrolls') continue;
-      if (orig.locked) delete next[item.uid];
-      else next[item.uid] = { locked: true, cleanup: true };
-    }
-    for (const item of unlock) {
-      const orig = originalByUid.get(item.uid);
-      if (!orig || orig.has_unknown_fields || orig.location === 'scrolls') continue;
-      if (!orig.locked) delete next[item.uid];
-      else next[item.uid] = { locked: false, cleanup: true };
-    }
-    setStagedLocks(next);
-    setNotice({ text: `快速清理已暂存锁定 ${lock.length} 件、解锁 ${unlock.length} 件。确认写入后生效。` });
+    const { items, native_sets, capabilities } = payload.snapshot;
+    const references = cleanupReferences(payload.save_scope, nativeEdits, liveLibrary, items);
+    if (!references) return;
+    const result = reconcileCleanup(items, stagedLocks, stagedTransfers, {
+      references, getStyle: createEquipmentStyle(items, native_sets),
+    }, request);
+    if (!result || (result.unlock && !capabilities.bulk_unlock_enabled)) return;
+    setStagedLocks(result.next);
+    return { lock: result.lock, unlock: result.unlock, batch: result.batch };
   };
 
   const handleStageTransfers = useCallback(
@@ -614,7 +652,7 @@ export default function App() {
           if (it.has_unknown_fields || it.kind === 'soul_core' || it.kind === 'scroll') continue;
           if (it.equipped_samurai_slot || it.equipped_ninja_slot || it.equipped_onmyo_seat) continue;
           const orig = originalByUid.get(it.uid);
-          if (!orig) continue;
+          if (!orig || itemIdentity(orig) !== itemIdentity(it)) continue;
           const matchesOriginal =
             (direction === 'to_storehouse' && orig.location === 'storehouse') ||
             (direction === 'to_backpack' && orig.location === 'backpack');
@@ -631,12 +669,12 @@ export default function App() {
   );
 
   const requestSessionChange = useCallback((action: () => void, path?: string) => {
-    if (!pendingTotal) return action();
-    setSessionAction({ kind: 'discard', path, action: () => {
+    if (!pendingTotal && !pendingDraft) return action();
+    setSessionAction({ kind: 'discard', path, pendingDraft, action: () => {
       setSessionAction(null);
       action();
     } });
-  }, [pendingTotal]);
+  }, [pendingTotal, pendingDraft]);
 
   const handleLoadCandidate = useCallback((path: string) => {
     requestSessionChange(() => void openSave(path, 'open'), path);
@@ -697,9 +735,12 @@ export default function App() {
   const canCommit = ready && (!stagedLockDetails.length || canWriteLock)
     && (!stagedTransferDetails.length || canTransfer)
     && (!(nativeEdits.length || stagedDeleteNativeSetDetails.length) || canNative);
-  const planDisabledReason = (kind: InventoryItem['kind'] | 'equipment') =>
-    payload?.compatibility.disabled[kind === 'soul_core' || kind === 'scroll' ? kind : 'equipment'];
-  const canPlan = (kind: InventoryItem['kind'] | 'equipment') => loaded && !planDisabledReason(kind);
+  const openCleanup = useCallback(() => setCleanupOpen(true), []);
+  const openCleanupNext = useCallback(() => setCleanupOpen('next'), []);
+  const planDisabledReason = useCallback((kind: InventoryItem['kind'] | 'equipment') =>
+    payload?.compatibility.disabled[kind === 'soul_core' || kind === 'scroll' ? kind : 'equipment'], [payload]);
+  const canPlan = useCallback((kind: InventoryItem['kind'] | 'equipment') => loaded && !planDisabledReason(kind),
+    [loaded, planDisabledReason]);
   const buildKey = payload?.compatibility.build ?? 'unknown';
   const compatibilityWarning = payload && !payload.compatibility.verified && warnedBuild !== buildKey && (
     <div className="warning-box">当前游戏版本尚未完成实机验证。首次写入前，建议另存一份完整存档备份。</div>
@@ -711,6 +752,10 @@ export default function App() {
     setSaveError('');
     setNotice(null);
     try {
+      if (!checkCleanupLocks(payload.snapshot.items,stagedLocks)) {
+        setSaveError('物品身份发生变化或替代品已不再锁定，请重新预览清理。');
+        return;
+      }
       const cleanup = stagedLockDetails.filter(d => stagedLocks[d.item.uid].cleanup);
       // Re-read local drafts here in case a plan changed after staging.
       const unlocks = stagedLockDetails.filter(d => !d.setLocked);
@@ -718,10 +763,20 @@ export default function App() {
         const op = stagedLocks[item.uid];
         return op.bulk || op.cleanup;
       });
-      if (unlocks.length) {
-        const refs = cleanupReferences(payload.save_scope, nativeEdits);
+      if (bulkUnlock && !payload.snapshot.capabilities.bulk_unlock_enabled) {
+        setSaveError('当前存档不可批量解锁，请撤销相关操作。');
+        return;
+      }
+      if (unlocks.length || cleanup.length) {
+        const refs = cleanupReferences(payload.save_scope, nativeEdits, liveLibrary, payload.snapshot.items);
         if (!refs || unlocks.some(d => bulkUnlockProtection(d.item, refs))) {
           setSaveError('无法核对配装或解锁目标已被引用，请撤销后重新选择。');
+          return;
+        }
+        if (cleanup.length && !cleanupStillValid(payload.save_scope, payload.snapshot.items, stagedLocks, stagedTransfers, {
+          references: refs, getStyle: createEquipmentStyle(payload.snapshot.items, payload.snapshot.native_sets),
+        })) {
+          setSaveError('快速清理的规则或去留结果已变化，请返回快速清理更新暂存后再写入。');
           return;
         }
       }
@@ -745,6 +800,7 @@ export default function App() {
         delete_native_set_indices: stagedDeleteNativeSetDetails.map((s) => s.index),
         expected_fingerprint_sha256: payload.snapshot.fingerprint_sha256,
       });
+      diagnostic('写入存档成功');
       setWarnedBuild(buildKey);
       setPayload((prev) =>
         prev
@@ -778,11 +834,12 @@ export default function App() {
         text: `已统一写入存档：${parts.join('、')}（校验和 0x${res.old_checksum.toString(16)} → 0x${res.new_checksum.toString(16)}，写前备份已保存）。请在游戏中重载核对。`,
       });
     } catch (e) {
+      diagnostic('写入存档失败');
       setSaveError(String(e));
     } finally {
       setLoadingMessage('');
     }
-  }, [canCommit, buildKey, payload, pendingTotal, stagedLocks, stagedLockDetails, stagedTransferDetails, stagedDeleteNativeSetDetails, nativeEdits, nativeSummary, clearStagedEdits]);
+  }, [canCommit, buildKey, payload, pendingTotal, stagedLocks, stagedLockDetails, stagedTransferDetails, stagedDeleteNativeSetDetails, nativeEdits, nativeSummary, clearStagedEdits, liveLibrary]);
 
   const handleConfirmRollback = useCallback(async () => {
     if (!canRollback || !rollbackTarget || !payload) return;
@@ -791,6 +848,7 @@ export default function App() {
     setNotice(null);
     try {
       const res = await rollbackSaveBackup(rollbackTarget.id, payload.save_scope, payload.snapshot.fingerprint_sha256);
+      diagnostic('回滚成功');
       setWarnedBuild(buildKey);
       setPayload((prev) =>
         prev
@@ -815,6 +873,7 @@ export default function App() {
         text: `已一键回滚至备份 ${res.outcome.restored_backup_id}（回滚前原文件已另存保护快照 ${res.outcome.pre_rollback_backup_id}）。`,
       });
     } catch (e) {
+      diagnostic('回滚失败');
       setSaveError(String(e));
     } finally {
       setLoadingMessage('');
@@ -842,13 +901,16 @@ export default function App() {
       { id: 'nav-codex', label: '前往：图鉴与规则', hint: '套装与词条词典', action: () => setPage('codex') },
       ...(snap
         ? [
-            { id: 'act-cleanup', label: '打开：快速清理', hint: '饰品 / 装备 / 魂核去重', action: () => { setPage('warehouse'); setCleanupOpen(true); } },
+            ...(showLegacyCleanup ? [
+              { id: 'act-cleanup', label: '打开：快速清理（旧版）', hint: '饰品 / 装备 / 魂核去重', action: () => { setPage('warehouse'); setCleanupOpen(true); } },
+            ] : []),
+            { id: 'act-cleanup-next', label: '打开：快速清理', hint: '预览规则与核对清单', action: () => { setPage('warehouse'); setCleanupOpen('next'); } },
             { id: 'scope-equip', label: '仓库切换：装备', hint: `${snap.stats.backpack_equipment + snap.stats.storehouse_equipment} 件`, action: () => { setPage('warehouse'); setScope('equipment'); } },
             { id: 'scope-core', label: '仓库切换：魂核', hint: `${snap.stats.backpack_soul_cores} 件`, action: () => { setPage('warehouse'); setScope('soul_cores'); } },
             { id: 'scope-scroll', label: '仓库切换：绘卷', hint: `${snap.stats.scrolls} 件`, action: () => { setPage('warehouse'); setScope('scrolls'); } },
           ]
         : []),
-      ...(snap && pendingTotal > 0 && canCommit
+      ...(snap && pendingTotal > 0
         ? [{ id: 'act-commit', label: `写入存档 (${pendingTotal})`, hint: stagedSummaryText, action: () => { setSaveError(''); setCommitDialogOpen(true); } }]
         : []),
       ...(isTauriRuntime()
@@ -861,14 +923,14 @@ export default function App() {
       { id: 'theme-light', label: '外观：浅色模式', action: () => updateThemePreference('light') },
       { id: 'theme-dark', label: '外观：深色模式', action: () => updateThemePreference('dark') },
     ],
-    [handlePickAndLoad, handleReloadCurrent, payload?.save_path, updateThemePreference, snap, pendingTotal, canCommit, stagedSummaryText],
+    [handlePickAndLoad, handleReloadCurrent, payload?.save_path, updateThemePreference, snap, pendingTotal, stagedSummaryText],
   );
 
   return (
-    <div className="app-shell">
+    <AppShell className="app-shell">
       {/* Left Navigation Rail */}
-      <aside className="rail" aria-label="主导航">
-        <div className="brand">
+      <Sidebar size="sm" className="rail" aria-label="主导航">
+        <SidebarHeader className="brand">
           <div className="brand-glyph" aria-hidden="true">
             <img src={resolvedTheme === 'dark' ? appIconDarkUrl : appIconLightUrl} alt="" />
           </div>
@@ -876,79 +938,50 @@ export default function App() {
             <span>NIOH 3</span>
             <strong>配装工坊</strong>
           </div>
-        </div>
+        </SidebarHeader>
 
-        <nav>
-          <span className="nav-section-label">工作区</span>
-          <button
-            type="button"
-            aria-current={page === 'workbench' ? 'page' : undefined}
-            onClick={() => setPage('workbench')}
-          >
-            <Home size={15} />
+        <NavGroup label="工作区">
+          <NavItem active={page === 'workbench'} onClick={() => setPage('workbench')}
+            icon={<Home size={15} />} badge={payload?.backups.length || undefined}>
             工作台
-            {payload && payload.backups.length > 0 && (
-              <span className="nav-badge nav-badge-count">{payload.backups.length}</span>
-            )}
-          </button>
-          <button
-            type="button"
-            aria-current={page === 'warehouse' ? 'page' : undefined}
-            onClick={() => setPage('warehouse')}
-          >
-            <Layers size={15} />
+          </NavItem>
+          <NavItem active={page === 'warehouse'} onClick={() => setPage('warehouse')}
+            icon={<Layers size={15} />} badge={snap?.stats.total_items}>
             仓库清理
-            {snap && <span className="nav-badge nav-badge-count">{snap.stats.total_items}</span>}
-          </button>
-          <button
-            type="button"
-            aria-current={page === 'builds' ? 'page' : undefined}
-            onClick={() => setPage('builds')}
-          >
-            <Swords size={15} />
+          </NavItem>
+          <NavItem active={page === 'builds'} onClick={() => setPage('builds')}
+            icon={<Swords size={15} />} badge={snap && nativeCount > 0 ? nativeCount : undefined}>
             配装工坊
-            {snap && nativeCount > 0 && (
-              <span className="nav-badge nav-badge-count">{nativeCount}</span>
-            )}
-          </button>
-
-          <span className="nav-divider" aria-hidden="true" />
-          <span className="nav-section-label">资料参考</span>
-          <button
-            type="button"
-            aria-current={page === 'codex' ? 'page' : undefined}
-            onClick={() => setPage('codex')}
-          >
-            <BookOpen size={15} />
+          </NavItem>
+        </NavGroup>
+        <NavGroup label="资料参考">
+          <NavItem active={page === 'codex'} onClick={() => setPage('codex')} icon={<BookOpen size={15} />}>
             图鉴与规则
-          </button>
-        </nav>
+          </NavItem>
+        </NavGroup>
 
-        <footer className="rail-footer">
-          <div className="theme-segmented rail-theme" role="group" aria-label="外观模式">
-            {(
-              [
-                ['system', '自动'],
-                ['light', '浅色'],
-                ['dark', '深色'],
-              ] as const
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                type="button"
-                aria-pressed={themePreference === value}
-                onClick={() => updateThemePreference(value)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <DesktopUpdates
-            busy={!startupReady || loading || !!sessionAction || commandOpen || commitDialogOpen || !!rollbackTarget}
-            blockedReason={pendingTotal ? '请先写入或撤销暂存操作。' : pendingDraft ? '请先保存或处理工坊中的临时方案和未保存修改。' : ''}
+        <SidebarFooter className="rail-footer">
+          <SegmentedControl
+            size="sm"
+            className="rail-theme"
+            ariaLabel="外观模式"
+            value={themePreference}
+            onChange={updateThemePreference}
+            options={[
+              { value: 'system', label: '自动' },
+              { value: 'light', label: '浅色' },
+              { value: 'dark', label: '深色' },
+            ]}
           />
-        </footer>
-      </aside>
+          <Button size="sm" variant="ghost" disabled={loading || preparing} onClick={() => void openFeedback(pages[page])}>
+            <MessageSquare size={14} />意见反馈
+          </Button>
+          <DesktopUpdates
+            busy={!!feedback || preparing || !startupReady || loading || !!sessionAction || commandOpen || commitDialogOpen || !!rollbackTarget}
+            blockedReason={pendingTotal ? '请先写入或撤销暂存操作。' : pendingDraft ? '本地方案保存失败，请先回工坊重试。' : ''}
+          />
+        </SidebarFooter>
+      </Sidebar>
 
       {/* Main Stage */}
       <div className="app-stage">
@@ -962,16 +995,16 @@ export default function App() {
             >
               <Search size={13} />
               <span>搜索或跳转…</span>
-              <kbd className="command-kbd">{isMacPlatform ? '⌘K' : 'Ctrl K'}</kbd>
+              <Kbd>{isMacPlatform ? '⌘K' : 'Ctrl K'}</Kbd>
             </button>
             {snap && (
-              <span
-                className="tag topbar-save-tag"
-                data-tone={payload?.is_live_steam_save ? 'accent' : 'muted'}
+              <Badge
+                className="topbar-save-tag"
+                tone={payload?.is_live_steam_save ? 'accent' : 'neutral'}
                 title={payload?.save_path ?? snap.source_label}
               >
                 {snap.source_label}
-              </span>
+              </Badge>
             )}
             {payload && <CompatibilityBadge report={payload.compatibility} checking={checkingCompatibility}
               message={compatibilityMessage} onRefresh={checkCompatibility} />}
@@ -982,27 +1015,27 @@ export default function App() {
               <div className="topbar-staged-pill" role="status" title={stagedSummaryText}>
                 <span className="staged-badge-dot" aria-hidden="true" />
                 <span className="topbar-staged-summary">{stagedSummaryText}</span>
-                <button
-                  type="button"
-                  className="quiet danger-quiet sm"
+                <Button
+                  size="sm"
+                  variant="danger-soft"
                   disabled={loading}
                   onClick={clearStagedEdits}
                   title="撤销全部暂存修改"
                 >
-                  <Undo2 size={12} /> 撤销
-                </button>
-                <button
-                  type="button"
-                  className="primary sm"
-                  disabled={!canCommit || loading}
+                  <Undo2 size={12} /> 全部撤销
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={loading}
                   onClick={() => {
                     setSaveError('');
                     setCommitDialogOpen(true);
                   }}
-                  title={!canCommit ? '部分暂存操作不可写入，请查看兼容详情' : '写前自动备份并一次性写入存档'}
+                  title="查看、撤销或确认写入暂存操作"
                 >
                   <Save size={12} /> 写入存档 ({pendingTotal})
-                </button>
+                </Button>
               </div>
             )}
 
@@ -1010,39 +1043,43 @@ export default function App() {
               <>
                 {payload?.save_path && (
                   <>
-                    <button
-                      type="button"
-                      className="sm"
+                    <Button
+                      size="sm"
                       onClick={() => void handleToggleWatch()}
                       title="监测游戏在参拜神社或退回标题画面时的自动存档变更"
                     >
                       <Activity size={12} style={{ color: watchEnabled ? 'var(--success)' : 'var(--subtle)' }} />
                       {watchEnabled ? '热监测中' : '监测已停'}
-                    </button>
-                    <button
-                      type="button"
-                      className="sm"
+                    </Button>
+                    <Button
+                      size="sm"
                       disabled={loading}
                       onClick={() => void handleReloadCurrent()}
                       title="重新从磁盘读取最新存档"
                     >
                       <RefreshCw size={12} />
                       刷新
-                    </button>
+                    </Button>
                   </>
                 )}
-                <button type="button" className="quiet sm" onClick={() => void handleCloseSession()}>
+                <Button size="sm" variant="ghost" onClick={() => void handleCloseSession()}>
                   关闭存档
-                </button>
+                </Button>
               </>
             ) : (
-              <span className="tag" data-tone="muted">
+              <Badge tone="neutral">
                 未导入存档
-              </span>
+              </Badge>
             )}
           </div>
         </header>
 
+        <EffectInfoProvider
+          effects={(payload?.codex ?? offlineCodex)?.effects}
+          sets={(payload?.codex ?? offlineCodex)?.sets}
+        >
+        <FeedbackEntry value={openFeedback}>
+        <PlannerWarnings value={payload?.compatibility.planner_warnings ?? {}}>
         <main className="stage-main">
           {payload?.read_only_reason && <div className="danger-box" role="alert">{payload.read_only_reason}</div>}
 
@@ -1053,14 +1090,9 @@ export default function App() {
                 {pendingTotal > 0 ? '刷新将会清空当前未写入的本地暂存修改。' : '刷新前已暂停写入和回滚。'}
               </div>
               <div style={{ display: 'flex', gap: 6 }}>
-                <button
-                  type="button"
-                  className="primary sm"
-                  disabled={loading}
-                  onClick={() => void handleReloadCurrent()}
-                >
+                <Button size="sm" variant="primary" disabled={loading} onClick={() => void handleReloadCurrent()}>
                   <RefreshCw size={12} /> 立即刷新快照
-                </button>
+                </Button>
               </div>
             </div>
           )}
@@ -1070,10 +1102,10 @@ export default function App() {
               <div className="page-header" style={{ marginBottom: '0.9rem' }}>
                 <h1 style={{ margin: 0 }}>工作台</h1>
                 {isTauriRuntime() && (
-                  <button type="button" className="primary" disabled={loading} onClick={() => void handlePickAndLoad()}>
+                  <Button data-air-density="default" variant="primary" disabled={loading} onClick={() => void handlePickAndLoad()}>
                     <FolderOpen size={14} />
                     选择存档文件
-                  </button>
+                  </Button>
                 )}
               </div>
 
@@ -1081,8 +1113,8 @@ export default function App() {
                 <section className="panel">
                   <div className="session-actions" style={{ justifyContent: 'space-between', marginTop: 0 }}>
                     <h2>Steam 正式存档</h2>
-                    {isTauriRuntime() && <button className="sm" onClick={() => void autoDetectPaths().then(setDetected)
-                      .catch(() => setNotice({ text: '重新检测失败，请手动选档。', error: true }))}>重新检测</button>}
+                    {isTauriRuntime() && <Button size="sm" onClick={() => void autoDetectPaths().then(setDetected)
+                      .catch(() => setNotice({ text: '重新检测失败，请手动选档。', error: true }))}>重新检测</Button>}
                   </div>
 
                   {candidates.length > 0 ? (
@@ -1096,25 +1128,25 @@ export default function App() {
                             <div style={{ minWidth: 0 }}>
                               <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontWeight: 600, flexWrap: 'wrap' }}>
                                 <span>{c.label}</span>
-                                <span className="tag" data-tone={level == null ? 'muted' : 'accent'}>
+                                <Badge tone={level == null ? 'neutral' : 'accent'}>
                                   {levelLabel(level)}
-                                </span>
+                                </Badge>
                                 {isCurrent && (
-                                  <span className="tag" data-tone="success">
+                                  <Badge tone="success">
                                     当前已打开
-                                  </span>
+                                  </Badge>
                                 )}
                               </div>
                               <div className="candidate-path">{c.path}</div>
                             </div>
-                            <button
-                              type="button"
-                              className={isCurrent ? 'sm' : 'primary sm'}
+                            <Button
+                              size="sm"
+                              variant={isCurrent ? 'secondary' : 'primary'}
                               disabled={loading}
                               onClick={() => void (isCurrent ? handleReloadCurrent() : handleLoadCandidate(c.path))}
                             >
                               {isCurrent ? '重新读取' : '打开'}
-                            </button>
+                            </Button>
                           </div>
                         );
                       })}
@@ -1133,23 +1165,26 @@ export default function App() {
                   {snap && effectiveStats ? (
                     <>
                       <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
-                        <span className="tag" data-tone="accent">
+                        <Badge tone="accent">
                           {currentSlot?.label ?? snap.source_label}
-                        </span>
-                        {payload && <span className="tag" data-tone="muted">
+                        </Badge>
+                        {payload && <Badge tone="neutral">
                           {saveKind(payload.is_live_steam_save, payload.is_backup_copy)} · {levelLabel(snap.character?.level ?? null)}
-                        </span>}
+                        </Badge>}
                       </div>
                       <div className="candidate-path">{payload?.save_path}</div>
                       {legacyTemplates.length > 0 && (
-                        <button type="button" className="sm" onClick={() => {
-                          const existing = new Set(templates.map(t => t.id));
-                          const imported = legacyTemplates.filter(t => !existing.has(t.id));
-                          if (handleTemplatesChange([...templates, ...imported])) {
-                            setLegacyTemplates([]);
-                            setNotice({ text: `已导入 ${imported.length} 个旧版模板，原件保留。` });
-                          }
-                        }}>导入旧版仓库模板 ({legacyTemplates.length})</button>
+                        <Button
+                          size="sm"
+                          onClick={() => {
+                            const existing = new Set(templates.map(t => t.id));
+                            const imported = legacyTemplates.filter(t => !existing.has(t.id));
+                            if (handleTemplatesChange([...templates, ...imported])) {
+                              setLegacyTemplates([]);
+                              setNotice({ text: `已导入 ${imported.length} 个旧版模板，原件保留。` });
+                            }
+                          }}
+                        >导入旧版仓库模板 ({legacyTemplates.length})</Button>
                       )}
                       <div className="stat-tiles">
                         <div className="stat-tile">
@@ -1177,13 +1212,13 @@ export default function App() {
                           <div className="stat-tile-value">{effectiveStats.locked_count}</div>
                         </div>
                       </div>
-                      <div style={{ marginTop: '0.9rem', display: 'flex', gap: '0.5rem' }}>
-                        <button type="button" className="primary" onClick={() => setPage('warehouse')}>
+                      <div data-air-density="default" style={{ marginTop: '0.9rem', display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
+                        <Button variant="primary" onClick={() => setPage('warehouse')}>
                           进入仓库清理 →
-                        </button>
-                        <button type="button" onClick={() => setPage('builds')}>
+                        </Button>
+                        <Button onClick={() => setPage('builds')}>
                           查看战斗准备
-                        </button>
+                        </Button>
                       </div>
                     </>
                   ) : (
@@ -1201,9 +1236,9 @@ export default function App() {
                       <History size={15} />
                       自动备份与回滚
                     </h2>
-                    <span className="tag" data-tone="muted">
+                    <Badge tone="neutral">
                       {recoveryBackups.length ? '上次存档 · 只读查看' : `共 ${payload?.backups.length ?? 0} 份 · 最多保留 25 份`}
-                    </span>
+                    </Badge>
                   </div>
 
                   {recoveryBackups.length > 0 ? (
@@ -1214,10 +1249,13 @@ export default function App() {
                             <strong>{b.label}</strong>
                             <div className="candidate-path">{b.path}</div>
                           </div>
-                          <button className="sm" disabled={loading || currentKey === savePathKey(b.path)}
-                            onClick={() => handleLoadCandidate(b.path)}>
+                          <Button
+                            size="sm"
+                            disabled={loading || currentKey === savePathKey(b.path)}
+                            onClick={() => handleLoadCandidate(b.path)}
+                          >
                             {currentKey === savePathKey(b.path) ? '当前已打开' : '只读查看'}
-                          </button>
+                          </Button>
                         </div>
                       ))}
                     </div>
@@ -1232,44 +1270,45 @@ export default function App() {
                           <div style={{ minWidth: 0 }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                               <strong style={{ fontSize: '0.85rem' }}>{formatTimeMs(b.created_at_ms)}</strong>
-                              <span className="tag" data-tone={b.reason === 'pre_rollback' ? 'warning' : 'accent'}>
+                              <Badge tone={b.reason === 'pre_rollback' ? 'warning' : 'accent'}>
                                 {formatBackupReason(b.reason)}
-                              </span>
+                              </Badge>
                               {b.game_build && b.game_build !== payload.compatibility.build && (
-                                <span className="tag" data-tone="warning">来自 Build {b.game_build}</span>
+                                <Badge tone="warning">来自 Build {b.game_build}</Badge>
                               )}
                               {b.changes_count > 0 && (
-                                <span className="tag" data-tone="muted">
+                                <Badge tone="neutral">
                                   变更 {b.changes_count} 件
-                                </span>
+                                </Badge>
                               )}
                             </div>
                             {b.changes_summary.length > 0 && (
                               <div className="backup-summary-chips">
                                 {b.changes_summary.slice(0, 5).map((s, i) => (
-                                  <span key={i} className="tag" data-tone="muted">
+                                  <Badge key={i} tone="neutral">
                                     {s}
-                                  </span>
+                                  </Badge>
                                 ))}
                                 {b.changes_summary.length > 5 && (
-                                  <span className="tag" data-tone="muted">
+                                  <Badge tone="neutral">
                                     +{b.changes_summary.length - 5} 项
-                                  </span>
+                                  </Badge>
                                 )}
                               </div>
                             )}
                           </div>
-                          <button
-                            type="button"
-                            className="sm"
-                            disabled={loading || !canRollback || (!!b.game_build && b.game_build !== payload.compatibility.build)}
+                          <Button
+                            size="sm"
+                            disabled={
+                              loading || !canRollback || (!!b.game_build && b.game_build !== payload.compatibility.build)
+                            }
                             onClick={() => {
                               setSaveError('');
                               setRollbackTarget(b);
                             }}
                           >
                             <RotateCcw size={12} /> 回滚到此备份
-                          </button>
+                          </Button>
                         </div>
                       ))}
                     </div>
@@ -1282,7 +1321,7 @@ export default function App() {
           {page === 'warehouse' &&
             (snap && effectiveStats ? (
               <WarehouseView
-                key={saveScope}
+                key={`warehouse:${saveScope}`}
                 writable={canWriteLock}
                 canTransfer={canTransfer}
                 canPlan={canPlan}
@@ -1298,7 +1337,8 @@ export default function App() {
                 ledger={payload?.ledger ?? null}
                 stagedUidSet={stagedUidSet}
                 stagedLocks={stagedLocks}
-                onQuickCleanup={() => setCleanupOpen(true)}
+                onQuickCleanup={showLegacyCleanup ? openCleanup : undefined}
+                onQuickCleanupNext={openCleanupNext}
                 externalGraceFilter={codexGraceFilter}
                 externalEnhancedArtFilter={codexEnhancedArtFilter}
                 onStageLocks={handleStageLocks}
@@ -1308,25 +1348,50 @@ export default function App() {
               <section className="panel">
                 <h1>仓库清理</h1>
                 <p style={{ color: 'var(--muted)' }}>请先在桌面端的工作台导入存档。</p>
-                <button type="button" className="primary" onClick={() => setPage('workbench')}>
+                <Button data-air-density="default" variant="primary" onClick={() => setPage('workbench')}>
                   前往工作台
-                </button>
+                </Button>
               </section>
             ))}
 
-          {cleanupOpen && payload && snap && (
-            <QuickCleanupDialog
-              items={effectiveItems}
+          {cleanupOpen === 'next' && payload && snap && (
+            <CleanupNextDialog
+              key={`cleanup-next:${payload.save_scope}`}
+              session={liveLibrary}
+              items={snap.items}
               nativeSets={snap.native_sets}
               nativeEdits={nativeEdits}
               codex={payload.codex}
               scope={payload.save_scope}
               startKind={scope === 'soul_cores' ? '魂核' : '饰品'}
-              staged={stagedUidSet}
+              locks={stagedLocks}
+              transfers={stagedTransfers}
+              pendingTotal={pendingTotal}
+              writable={canWriteLock && !loading}
+              bulkEnabled={snap.capabilities.bulk_unlock_enabled}
+              onStage={stageReviewedCleanup}
+              onOpenCommit={() => {
+                setCleanupOpen(false);
+                setSaveError('');
+                setCommitDialogOpen(true);
+              }}
+              onClose={() => setCleanupOpen(false)}
+            />
+          )}
+          {cleanupOpen === true && payload && snap && (
+            <QuickCleanupDialog
+              session={liveLibrary}
+              items={snap.items}
+              nativeSets={snap.native_sets}
+              nativeEdits={nativeEdits}
+              codex={payload.codex}
+              scope={payload.save_scope}
+              startKind={scope === 'soul_cores' ? '魂核' : '饰品'}
+              locks={stagedLocks}
+              transfers={stagedTransfers}
               pendingTotal={pendingTotal}
               writable={canWriteLock}
               bulkEnabled={snap.capabilities.bulk_unlock_enabled}
-              stagedUnlocks={stagedUnlocks}
               onStage={stageCleanup}
               onOpenCommit={() => {
                 setCleanupOpen(false);
@@ -1352,6 +1417,7 @@ export default function App() {
                 setWorkshopSession({ token: workshopSessionToken, scope: saveScope, library })
               }
               capacity={capacity}
+              saveFailed={pendingDraft}
               onPendingDraftChange={setPendingDraft}
               items={effectiveItems}
               nativeSets={snap?.native_sets ?? []}
@@ -1391,32 +1457,61 @@ export default function App() {
             />
           )}
         </main>
+        </PlannerWarnings>
+        </FeedbackEntry>
+        </EffectInfoProvider>
       </div>
 
+      {feedback && (
+        <FeedbackDialog
+          info={feedback.info}
+          context={feedback.context}
+          logs={feedback.preview.logs}
+          saveChanged={!!externalChange}
+          save={feedbackSave ? {
+            slot: feedbackSave.slot, size: feedbackSave.size,
+            modifiedAt: new Date(Number(feedbackSave.modifiedNs) / 1e6).toISOString(),
+          } : undefined}
+          onClose={() => setFeedback(undefined)}
+          onSubmit={form => sendFeedback(feedback, form)}
+        />
+      )}
+      {panic && startupReady && !loading && !notice && !sessionAction && (
+        <div className="toast-notice" role="status">
+          上次运行发生异常。可在意见反馈中查看并选择附带应用诊断日志。
+          <Button size="sm" onClick={() => void openFeedback('应用异常')}>意见反馈</Button>
+          <Button size="sm" variant="ghost" onClick={() => setPanic(false)}>忽略</Button>
+        </div>
+      )}
       {notice && (
         <div className="toast-notice" data-error={notice.error ? 'true' : undefined}>
           <span role={notice.error ? 'alert' : 'status'}>{notice.text}</span>
-          <button type="button" className="quiet sm" onClick={() => setNotice(null)} aria-label="关闭提示">
+          <Button size="sm" variant="ghost" onClick={() => setNotice(null)} aria-label="关闭提示">
             ×
-          </button>
+          </Button>
         </div>
       )}
 
-      <dialog
-        ref={loadingDialogRef}
+      <Dialog
+        open={loading}
+        hideCloseButton
+        dismissible={false}
         className="panel snapshot-loading"
-        aria-labelledby="snapshot-loading-message"
-        onCancel={(event) => event.preventDefault()}
+        ariaLabel={loadingMessage}
+        onClose={() => {}}
       >
-        <LoaderCircle size={24} aria-hidden="true" />
-        <strong id="snapshot-loading-message" role="status">{loadingMessage}</strong>
-      </dialog>
+        <Spinner size={24} label="" />
+        <strong role="status">{loadingMessage}</strong>
+      </Dialog>
 
       {/* Unified Staged Edits Commit Confirmation Dialog */}
       <Dialog
-        ref={commitDialogRef}
-        className="panel"
-        onDismiss={() => setCommitDialogOpen(false)}
+        open={commitDialogOpen}
+        hideCloseButton
+        dismissible={!loading}
+        ariaLabel="确认统一写入存档"
+        className="panel staged-dialog"
+        onClose={() => setCommitDialogOpen(false)}
       >
         <h2>确认统一写入存档（共 {pendingTotal} 项变更）</h2>
 
@@ -1434,98 +1529,58 @@ export default function App() {
             写入后战斗准备 {nativeCount}/{NATIVE_SET_LIMIT} 套。原生战斗准备写入尚待 Windows 实机验证，建议先使用存档副本测试。
           </div>
         )}
-        {stagedLockDetails.length > 0 && (
-          <p className="page-desc">锁定 {stagedLockDetails.length - stagedUnlocks.size} 件 · 解锁 {stagedUnlocks.size} 件</p>
+        {commitDialogOpen && snap && (
+          <StagedPreview
+            changes={{ locks: stagedLocks, transfers: stagedTransfers, edits: nativeEdits, deletions: stagedDeleteNativeSets }}
+            originals={originalByUid}
+            nativeSets={snap.native_sets}
+            busy={loading}
+            onChange={next => {
+              if (loading) return;
+              const count = nativeCapacity(snap.native_sets.length, snap.native_empty_slots ?? [], new Set(next.deletions), next.edits).count;
+              if (count > NATIVE_SET_LIMIT) {
+                setSaveError('恢复后战斗准备将超过上限，请先撤销一项新增。');
+                return;
+              }
+              setSaveError('');
+              setStagedLocks(next.locks);
+              setStagedTransfers(next.transfers);
+              setNativeEdits(next.edits);
+              setStagedDeleteNativeSets(next.deletions);
+              if (!next.edits.length && !next.deletions.length && !Object.keys(next.locks).length && !Object.keys(next.transfers).length) {
+                setCommitDialogOpen(false);
+              }
+            }}
+          />
         )}
-        <div className="write-preview-list">
-          {stagedLockDetails.slice(0, showAllChanges ? undefined : 40).map(({ item, setLocked }) => (
-            <div key={`lk-${item.uid}`} className="write-preview-row">
-              <div style={{ minWidth: 0 }}>
-                <span className={`item-name r-text-${Math.min(5, item.rarity)}`}>{item.name}</span>{' '}
-                <span style={{ color: 'var(--muted)' }}>
-                  Lv.{item.level}
-                  {item.plus_value > 0 ? ` (+${item.plus_value})` : ''}
-                </span>
-              </div>
-              <span className="tag" data-tone={setLocked ? 'success' : 'warning'}>
-                {stagedLocks[item.uid].cleanup && '快速清理 · '}{setLocked ? '锁定' : '解锁'}
-              </span>
-            </div>
-          ))}
-          {stagedTransferDetails.slice(0, showAllChanges ? undefined : 40).map(({ item, direction }) => (
-            <div key={`tx-${item.uid}`} className="write-preview-row">
-              <div style={{ minWidth: 0 }}>
-                <span className={`item-name r-text-${Math.min(5, item.rarity)}`}>{item.name}</span>{' '}
-                <span style={{ color: 'var(--muted)' }}>
-                  Lv.{item.level}
-                  {item.plus_value > 0 ? ` (+${item.plus_value})` : ''} · {item.category}
-                </span>
-              </div>
-              <span className="tag" data-tone="accent">
-                {direction === 'to_storehouse' ? '背包 → 仓库' : '仓库 → 背包'}
-              </span>
-            </div>
-          ))}
-          {nativeEdits.map((edit) => {
-            const old = snap?.native_sets.find((s) => s.index === edit.index);
-            return (
-              <div className="write-preview-row" key={edit.index}>
-                <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
-                  槽位 #{edit.index + 1} · {old && old.name !== edit.name && `${old.name} → `}<strong>{edit.name}</strong>
-                  {edit.action !== 'rename' && (
-                    <div className="page-desc">
-                      装备 {[...edit.loadout.samurai, ...edit.loadout.ninja].filter(Boolean).length} · 魂核 {edit.loadout.soul_cores.filter(Boolean).length} · 快捷键 {edit.loadout.shortcuts.flat().filter(Boolean).length}
-                      {edit.action === 'create' && ` · 底版 #${edit.base_index + 1}`}
-                    </div>
-                  )}
-                </div>
-                <span className="tag" data-tone={edit.action === 'overwrite' ? 'warning' : 'accent'}>{nativeLabels[edit.action]}战斗准备</span>
-              </div>
-            );
-          })}
-          {stagedDeleteNativeSetDetails.map((ns) => (
-            <div key={`del-ns-${ns.index}`} className="write-preview-row">
-              <div style={{ minWidth: 0 }}>
-                <strong style={{ color: 'var(--error)' }}>{ns.name}</strong>{' '}
-                <span style={{ color: 'var(--muted)' }}>槽位 #{ns.index + 1}</span>
-              </div>
-              <span className="tag" data-tone="danger">
-                删除战斗准备
-              </span>
-            </div>
-          ))}
-          {!showAllChanges && (stagedLockDetails.length > 40 || stagedTransferDetails.length > 40) && (
-            <button className="sm" onClick={() => setShowAllChanges(true)}>
-              展开其余 {Math.max(0, stagedLockDetails.length - 40) + Math.max(0, stagedTransferDetails.length - 40)} 项变更
-            </button>
-          )}
-        </div>
-
         <p style={{ margin: '0 0 0.75rem', fontSize: '0.8rem', color: 'var(--muted)' }}>
           写入前会自动生成备份。{canRollback && '可在工作台回滚。'}
         </p>
+        {!canCommit && !loading && <p className="warning-box">当前不能写入，仍可撤销暂存操作。请检查存档状态和兼容详情。</p>}
         {saveError && <div className="danger-box" role="alert">{saveError}</div>}
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-          <button type="button" disabled={loading} onClick={() => setCommitDialogOpen(false)}>
+        <div className="template-actions" data-air-density="default">
+          <Button disabled={loading} onClick={() => setCommitDialogOpen(false)}>
             取消
-          </button>
-          <button
-            type="button"
-            className="primary"
-            disabled={loading || !canCommit}
+          </Button>
+          <Button
+            variant="primary"
+            disabled={loading || !canCommit || !pendingTotal}
             onClick={() => void handleConfirmCommitStaged()}
           >
-            <Save size={13} /> 确认统一写入
-          </button>
+            <Save size={13} /> 确认写入全部 {pendingTotal} 项
+          </Button>
         </div>
       </Dialog>
 
       {/* Rollback Confirmation Dialog */}
       <Dialog
-        ref={rollbackDialogRef}
+        open={!!rollbackTarget}
+        hideCloseButton
+        dismissible={!loading}
+        ariaLabel="确认一键回滚存档"
         className="panel"
-        onDismiss={() => setRollbackTarget(null)}
+        onClose={() => setRollbackTarget(null)}
       >
         <h2>确认一键回滚存档</h2>
         {payload && <SaveTarget save={payload} />}
@@ -1549,20 +1604,21 @@ export default function App() {
               回滚前会校验备份完整性，并自动保留当前存档快照。
             </p>
             {saveError && <div className="danger-box" role="alert">{saveError}</div>}
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
-              <button type="button" disabled={loading} onClick={() => setRollbackTarget(null)}>
+            <div className="template-actions" data-air-density="default">
+              <Button disabled={loading} onClick={() => setRollbackTarget(null)}>
                 取消
-              </button>
-              <button type="button" className="primary" disabled={loading || !canRollback} onClick={() => void handleConfirmRollback()}>
+              </Button>
+              <Button variant="primary" disabled={loading || !canRollback} onClick={() => void handleConfirmRollback()}>
                 <RotateCcw size={13} /> 确认回滚
-              </button>
+              </Button>
             </div>
           </>
         )}
       </Dialog>
 
       {sessionAction && <SaveSessionDialog action={sessionAction} count={pendingTotal} onDismiss={() => setSessionAction(null)} />}
-      <CommandPalette open={commandOpen} commands={commands} onClose={() => setCommandOpen(false)} />
-    </div>
+      <CommandPalette className="command-palette-dialog" placeholder="搜索页面、快速清理、外观模式或操作…"
+        emptyText="无匹配操作" open={commandOpen} commands={commands} onClose={() => setCommandOpen(false)} />
+    </AppShell>
   );
 }

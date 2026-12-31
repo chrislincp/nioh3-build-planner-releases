@@ -1,0 +1,69 @@
+.update-controls, .update-actions, .update-heading, .update-numbers {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .6rem;
+}
+
+.update-controls > .air-btn { min-width: 5.6rem; }
+.update-failure { color: var(--air-danger-ink); }
+
+dialog.air-dialog.update-dialog {
+  --update-ink: var(--air-accent-ink);
+  --update-soft: var(--air-accent-soft);
+  padding: 1.6rem;
+  border-radius: var(--air-radius-xl);
+  font-size: 14px;
+  line-height: 1.6;
+}
+
+dialog.update-dialog.update-warning {
+  --update-ink: var(--air-warning-ink);
+  --update-soft: var(--air-warning-soft);
+}
+
+.update-heading { justify-content: flex-start; gap: 13px; }
+
+.update-symbol {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  border-radius: var(--air-radius-lg);
+  background: var(--update-soft);
+  color: var(--update-ink);
+}
+
+.update-dialog h2 { margin: 0; font-size: 19px; }
+.update-version, .update-meter p { color: var(--air-muted); font-size: 13px; }
+.update-version { margin-top: 2px; }
+.update-dialog p { margin: 0; color: var(--air-muted); line-height: 1.8; }
+.update-heading + p { margin-top: 19px; }
+.update-dialog .update-reason { color: var(--air-text); line-height: 1.9; }
+.update-notes {
+  margin: 20px 0 12px;
+  padding: 12px 15px;
+  border-radius: var(--air-radius-md);
+  background: var(--air-surface-recessed);
+  max-height: 40vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.update-notes strong { display: block; margin-bottom: 3px; }
+.update-numbers {
+  margin: 22px 0 8px;
+  color: var(--air-muted);
+  font-variant-numeric: tabular-nums;
+}
+.update-numbers b, .update-meter[data-stalled='true'] p { color: var(--update-ink); }
+.update-meter p { margin-top: 10px; }
+.update-meter .air-progress { width: 100%; height: 7px; display: block; }
+.update-warning .air-progress[value]::-webkit-progress-value { background: var(--air-warning); }
+.update-actions { justify-content: flex-end; margin-top: 23px; }
+.update-actions .air-btn { min-height: 35px; padding-inline: 15px; font-size: 14px; }
+.update-actions .air-btn:first-child:not(:only-child) {
+  margin-right: auto;
+  margin-left: -10px;
+  color: var(--air-muted);
+}

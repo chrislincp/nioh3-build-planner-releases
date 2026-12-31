@@ -19,7 +19,98 @@ try {
     importableBuilds, clearLegacyBuilds, nativeCapacity, indexDraftItems,
     createDraftFromCurrentEquipped, createDraftFromNativeSet, planStatus, assignEquipSlot,
   } = await vite.ssrLoadModule('/src/storage/builds.ts');
-  const { changeSoulCore } = await vite.ssrLoadModule('/src/storage/soulCores.ts');
+  {
+    const {copyDraft, itemIdentity, loadAssumptions, saveAssumptions} = await vite.ssrLoadModule('/src/storage/builds.ts');
+    const {draftMaterials, retainTargets, resolveMaterials} = await vite.ssrLoadModule('/src/storage/materials.ts');
+    const {activeTiers,comparisonRows,shareBuild,styleSummary,swapWarnings,gearChanges} = await vite.ssrLoadModule('/src/storage/buildComparison.ts');
+    const unknownSet = {displayName:'未收录套装', def:null, equippedPieces:5};
+    assert.deepEqual(activeTiers([{...unknownSet, effectivePieces:6}]), ['未收录套装（实穿5件，减件后按6件估算，效果待核对）']);
+    assert.deepEqual(activeTiers([{...unknownSet, effectivePieces:5}]), ['未收录套装（实穿5件，效果待核对）']);
+    const prefs = {powerSkill:true, clanToughness:7};
+    assert.ok(saveAssumptions('alice', prefs));
+    assert.deepEqual(loadAssumptions('alice'),prefs);
+    assert.deepEqual(loadAssumptions('bob'),{powerSkill:false,clanToughness:0});
+    const gear = {uid:998822, inv_index:13456, kind:'armor', category:'头盔', name:'测试头盔', item_id:92233,
+      grace_name:'甲', stat_reqs:[], level:190, base_weight_tenths:45, base_toughness:15, effects:[]};
+    const body = {...gear, uid:998823, item_id:92234, category:'胸甲', name:'测试胸甲'};
+    const items = [gear,body];
+    const draft = createEmptyDraft('private-name');
+    draft.note = 'C:/secret/save';
+    draft.samurai = {head:gear.uid,chest:body.uid};
+    draft.identities = Object.fromEntries(items.map(it=>[it.uid,itemIdentity(it)]));
+    const goal = {name:gear.name,slot:'head',key:String(gear.uid),identity:itemIdentity(gear),grace:'乙'};
+    draft.targets = {samurai:[goal]};
+    assert.ok(saveBuildLibrary({plans:[{draft,saved:draft}],activeId:draft.id},'alice'));
+    const loaded = loadSavedBuildLibrary('alice').plans[0].draft;
+    assert.deepEqual(loaded.targets,draft.targets);
+    assert.equal(loadSavedBuildLibrary('bob').plans.length,0);
+    const copy = copyDraft(loaded,'copy');
+    copy.targets.samurai[0].grace='丙';
+    assert.ok(resolveMaterials([...draftMaterials(loaded),...draftMaterials(copy)], items)[0].conflict);
+    assert.deepEqual(resolveMaterials(draftMaterials(loaded),items)[0].tasks,['乙']);
+    assert.equal(resolveMaterials(draftMaterials(loaded),[{...gear,item_id:12}])[0].item,undefined);
+    assert.equal(draftMaterials(retainTargets({...loaded,identities:{}})).length,0);
+    const current = comparisonRows(loaded, items, [], prefs, [], 'samurai');
+    assert.ok(current.get('武士 · 头盔').includes('测试头盔'));
+    assert.ok(!current.has('忍者 · 负重 / 坚忍') && !current.has('待加工'));
+    assert.ok(current.get('武士 · 头盔').includes('甲') && !current.get('武士 · 头盔').includes('乙'));
+    const missing = comparisonRows(loaded, [body], [], prefs, [], 'samurai');
+    assert.match(missing.get('武士 · 负重 / 坚忍'),/待核对/);
+    const removed = retainTargets({...loaded,samurai:{chest:body.uid}});
+    assert.equal(draftMaterials(removed).length,0);
+    const sets = [{name:'甲',set_id:1,is_grace:true,bonuses:[{pieces:2,tier_flags:0,name:'体力',prefix:1,raw_value:10}]}];
+    const text = shareBuild(comparisonRows(loaded,items,sets,prefs));
+    assert.match(text,/测试头盔/);
+    assert.match(text,/待加工/);
+    assert.doesNotMatch(text,/secret|private-name|alice|998822|13456|92233/);
+    assert.ok(!text.includes(draft.id));
+    const summary = d=>styleSummary(d,'samurai',new Map(items.map(it=>[it.uid,it])),null,sets,prefs);
+    const full = summary(loaded);
+    assert.deepEqual(swapWarnings(full,summary(removed)),['失去 甲 2件效果']);
+    assert.deepEqual(swapWarnings(summary(removed),full),[]);
+    assert.deepEqual(swapWarnings(full,{...full,weightTenths:91,toughnessValue:35}),[]);
+    const high = {...full,agility:'AA',toughnessGrade:'A'};
+    const low = {...full,agility:'A',toughnessGrade:'B'};
+    assert.deepEqual(swapWarnings(high,low),['敏捷 AA → A','坚忍 A → B']);
+    assert.deepEqual(swapWarnings(low,high),[]);
+    assert.deepEqual(swapWarnings(high,{...low,agility:null}),['坚忍 A → B']);
+    assert.deepEqual(swapWarnings(high,{...low,missing:true}),[]);
+    const armorSets = [{...sets[0],is_grace:false,bonuses:[...sets[0].bonuses,{pieces:2,tier_flags:1,name:'神宝追加',prefix:2,raw_value:10}]}];
+    const withRarity = (rarity,defs) => styleSummary(loaded,'samurai',new Map(items.map(it=>[it.uid,{
+      ...it,grace_name:null,set_name:'甲',rarity:it===gear?rarity:5,
+    }])),null,defs,prefs,'verified');
+    assert.deepEqual(swapWarnings(withRarity(5,armorSets),withRarity(4,armorSets)),['失去 甲 2件（神宝）效果']);
+    assert.deepEqual(withRarity(5,[]).tiers,[]);
+    assert.deepEqual(gearChanges(summary(loaded),summary(removed)), {stats:'负重 -4.5　坚忍 -15',lost:['甲 2件'],gained:[]});
+    assert.deepEqual(gearChanges(summary(removed),summary(loaded)), {stats:'负重 +4.5　坚忍 +15',lost:[],gained:['甲 2件']});
+    assert.equal(gearChanges({...summary(removed),missing:true},summary(loaded)),null);
+    assert.equal(summary(loaded).load.startsWith('9.0/'),true);
+    assert.equal(summary(removed).toughness.startsWith('22 '),true);
+  }
+  const { changeSoulCore, applyYangCores } = await vite.ssrLoadModule('/src/storage/soulCores.ts');
+
+  const { resolveSoulTarget } = await vite.ssrLoadModule('/src/storage/soulTargetRange.ts');
+  const range = (rows, min = '', max = '') => resolveSoulTarget({
+    option: {
+      group_key: 1, max_formatted_value: rows.at(-1)[1],
+      values: rows.map(([raw_value, label]) => ({ raw_value, label })),
+    },
+    min, max,
+  });
+  const damage = [[8, '+0.8%'], [82, '+8.2%'], [83, '+8.3%'], [84, '+8.4%']];
+  assert.equal(range(damage).hint, '+0.8%、+8.2% ～ +8.4%');
+  assert.equal(range(damage, '8.2', '8.3').target.max_raw_value, 83);
+  assert.equal(range(damage, '8.2').target.max_raw_value, null);
+  assert.equal(range(damage, '1', '8').error, '该范围内没有可洗出的数值');
+  assert.equal(range(damage, '8.3', '8.2').error, '下限不能高于上限');
+  assert.ok(range(damage, '8.25').error);
+  assert.equal(range([[55, '-5.5%']], '5.5').target.min_raw_value, 55);
+  assert.equal(range([[25, '+25']], '25').target.min_raw_value, 25);
+  assert.ok(range([[25, '+25']], '24.9').error);
+  assert.equal(range([[1, '']]).highest, '');
+  const grade = range([[1, 'A+'], [2, 'AA-'], [3, 'AA-']], 'AA-', 'AA-');
+  assert.deepEqual(grade.grades, ['A+', 'AA-']);
+  assert.deepEqual(grade.target, { group_key: 1, min_raw_value: 2, max_raw_value: 3 });
 
   const plans = Array.from({ length: 101 }, (_, i) => ({ draft: createEmptyDraft(String(i)), saved: null }));
   const original = JSON.stringify([plans[0].draft]);
@@ -146,6 +237,10 @@ try {
   coreDraft = changeSoulCore(coreDraft, 'yin_1', coreB, coreMap);
   coreDraft.shortcuts[0] = ['使役符·火车', '禁火符', '仙药', null];
   // Swap coreB into yang_1 -> coreA moves to yin_1; both 使役符·火车 and 禁火符 lose their source and are cleared
+  const moved = applyYangCores(coreDraft,{yang_1:302,yang_2:301},coreMap);
+  assert.equal(moved.soulCores.yin_1,undefined);
+  assert.deepEqual(moved.shortcuts[0],['使役符·火车', null, '仙药', null]);
+  assert.equal(coreDraft.soulCores.yin_1,302);
   coreDraft = changeSoulCore(coreDraft, 'yang_1', coreB, coreMap);
   assert.equal(coreDraft.soulCores.yang_1, 302);
   assert.equal(coreDraft.soulCores.yin_1, 301);

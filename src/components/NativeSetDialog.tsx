@@ -1,7 +1,7 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { Button, Dialog, Input } from '@chrislincp/air-ui';
+import { useState } from 'react';
 import { MAX_BUILD_NAME_LEN, clampBuildName } from '../storage/builds';
 import type { NativeEdit, NativeEquipmentSet, NativeLoadout } from '../types';
-import { Dialog } from './Dialog';
 import { Select } from './Select';
 
 type Props = {
@@ -17,7 +17,6 @@ type Props = {
 
 export function NativeSetDialog(props: Props) {
   const { sets, available, reserved, onClose, onStage } = props;
-  const dialog = useRef<HTMLDialogElement>(null);
   const reused = sets.find((s) => s.index === available);
   const targets = sets.filter((s) => !reserved.has(s.index));
   const rename = props.mode === 'rename';
@@ -28,12 +27,6 @@ export function NativeSetDialog(props: Props) {
   const creating = !rename && target === '';
   const label = rename ? '重命名' : creating ? '新增' : '覆盖';
   const options = sets.map((s) => ({ value: String(s.index), label: `#${s.index + 1} · ${s.name}` }));
-
-  useLayoutEffect(() => {
-    const node = dialog.current!;
-    node.showModal();
-    return () => node.close();
-  }, []);
 
   const submit = () => {
     const clean = name.trim();
@@ -61,7 +54,7 @@ export function NativeSetDialog(props: Props) {
   };
 
   return (
-    <Dialog ref={dialog} className="panel" aria-labelledby="native-title" onDismiss={onClose}>
+    <Dialog open hideCloseButton className="panel" ariaLabel="战斗准备" onClose={onClose}>
       <h2 id="native-title">{rename ? `重命名战斗准备 #${Number(target) + 1}` : '暂存为游戏战斗准备'}</h2>
       <form className="template-form" onSubmit={(event) => { event.preventDefault(); submit(); }}>
         {!rename && (
@@ -79,12 +72,13 @@ export function NativeSetDialog(props: Props) {
             }}
           />
         )}
-        <label className="field">
-          <span>战斗准备名称（{name.length}/{MAX_BUILD_NAME_LEN}）</span>
-          <input
+        <label className="air-field">
+          <span className="air-field__label">战斗准备名称（{name.length}/{MAX_BUILD_NAME_LEN}）</span>
+          <Input
+            size="sm"
             value={name}
             maxLength={MAX_BUILD_NAME_LEN}
-            onChange={(e) => {
+            onChange={e => {
               setName(clampBuildName(e.target.value));
               setError('');
             }}
@@ -106,10 +100,18 @@ export function NativeSetDialog(props: Props) {
         </div>
         {error && <div role="alert" className="danger-box">{error}</div>}
         <div className="template-actions">
-          <button type="button" onClick={onClose}>取消</button>
-          <button type="submit" className="primary" disabled={!name.trim() || (rename && name.trim() === props.target.name) || (creating && (available == null || !sets.length))}>
+          <Button onClick={onClose}>取消</Button>
+          <Button
+            variant="primary"
+            type="submit"
+            disabled={
+              !name.trim() ||
+              (rename && name.trim() === props.target.name) ||
+              (creating && (available == null || !sets.length))
+            }
+          >
             暂存{label}
-          </button>
+          </Button>
         </div>
       </form>
     </Dialog>

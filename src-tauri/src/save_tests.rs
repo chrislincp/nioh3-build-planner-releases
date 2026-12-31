@@ -1090,3 +1090,26 @@ fn shifted_native_copy_roundtrip() {
         println!("Windows test stages: {}", dir.keep().display());
     }
 }
+
+#[test]
+fn build_scroll_slots_keep_stamina_and_special_effects() {
+    let slot = FormattedSlot {
+        slot: 1, prefix: 14097, name: "武之深奥".into(), effect_id: 2,
+        is_star: true, is_fixed: false, is_special_pool: false, is_grace: false,
+        raw_value: 150, formatted_value: String::new(), roll: 0, matched_target: false,
+    };
+    assert!(available_build_scroll_slot(&slot));
+    assert!(available_build_scroll_slot(&FormattedSlot { prefix: 63669, name: "体之深奥".into(), ..slot.clone() }));
+    for protected in [
+        FormattedSlot { prefix: 17193, name: "刚之深奥".into(), ..slot.clone() },
+        FormattedSlot { prefix: 60609, ..slot.clone() },
+        FormattedSlot { prefix: 46078, ..slot.clone() },
+        FormattedSlot { is_fixed: true, ..slot.clone() },
+        FormattedSlot { is_grace: true, ..slot.clone() },
+        FormattedSlot { is_special_pool: true, ..slot.clone() },
+        FormattedSlot { effect_id: 1, ..slot.clone() },
+        FormattedSlot { name: "通往修罗道的指引".into(), ..slot },
+    ] {
+        assert!(!available_build_scroll_slot(&protected));
+    }
+}

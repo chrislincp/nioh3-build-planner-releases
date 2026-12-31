@@ -1,10 +1,10 @@
-import { useLayoutEffect, useRef } from 'react';
+import { Button, Dialog, Table } from '@chrislincp/air-ui';
 import { Eye, EyeOff, Lock, Unlock, X } from 'lucide-react';
 import { effectDisplayName } from '../storage/setNames';
 import { soulTalismanLabels } from '../storage/soulCores';
 import { CrucibleTag } from './WeaponMark';
-import { Dialog } from './Dialog';
-import type { InventoryItem, ItemEffect } from '../types';
+import { EffectLink, ItemEffectLink } from './EffectInfo';
+import type { InventoryItem, ItemEffect, SoulTalisman } from '../types';
 
 interface CompareDialogProps {
   writable: boolean;
@@ -22,6 +22,8 @@ interface ComparisonRow {
   label: string;
   values: string[];
   best?: number[];
+  effects?: (ItemEffect | undefined)[];
+  talismans?: (SoulTalisman | undefined)[];
 }
 
 function bestValues(effects: (ItemEffect | undefined)[]) {
@@ -53,7 +55,11 @@ function comparisonRows(items: InventoryItem[], isVisible: CompareDialogProps['i
   if (items.some((it) => it.kind === 'soul_core')) {
     const charms = items.map((it) => soulTalismanLabels(it));
     for (const [i, seat] of ['阳之座', '阴之座'].entries()) {
-      rows.push({ label: seat + ' · 参考装备量', values: charms.map((pair) => pair[i]?.label ?? '—') });
+      rows.push({
+        label: seat + ' · 参考装备量',
+        values: charms.map((pair) => pair[i]?.label ?? '—'),
+        talismans: charms.map(pair => pair[i]?.charm),
+      });
     }
   }
 
@@ -65,7 +71,7 @@ function comparisonRows(items: InventoryItem[], isVisible: CompareDialogProps['i
       return [e.is_star && '★', effectDisplayName(e, items[i].rarity), e.formatted_value]
         .filter(Boolean).join(' ');
     });
-    rows.push({ label: `词条${slot + 1}`, values, best: bestValues(effects) });
+    rows.push({ label: `词条${slot + 1}`, values, effects, best: bestValues(effects) });
   }
   return rows;
 }
@@ -73,27 +79,16 @@ function comparisonRows(items: InventoryItem[], isVisible: CompareDialogProps['i
 export const CompareDialog = ({
   writable, items, stagedUidSet, isVisible, onReveal, onStageLocks, onRemove, onClear, onClose,
 }: CompareDialogProps) => {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const node = dialog.current!;
-    node.showModal();
-    return () => node.close();
-  }, []);
 
   return (
-    <Dialog
-      ref={dialog}
-      className="panel compare-dialog"
-      aria-labelledby="compare-title"
-      onDismiss={onClose}
-    >
+    <Dialog open hideCloseButton className="panel compare-dialog" ariaLabel="装备对比" onClose={onClose}>
       <div className="compare-head">
         <h2 id="compare-title">物品对比 · {items.length} 件</h2>
-        <button className="quiet sm" onClick={onClear}>清空对比</button>
-        <button type="button" className="quiet sm" aria-label="关闭对比" onClick={onClose}><X size={16} /></button>
+        <Button size="sm" variant="ghost" onClick={onClear}>清空对比</Button>
+        <Button size="sm" variant="ghost" aria-label="关闭对比" onClick={onClose}><X size={16} /></Button>
       </div>
       <div className="compare-scroll">
-        <table>
+        <Table compact>
           <thead>
             <tr>
               <th scope="col">对比项</th>
@@ -101,7 +96,7 @@ export const CompareDialog = ({
                 <th scope="col" key={i}>
                   <div className="compare-actions">
                     <span className={`r-text-${Math.min(5, it.rarity)}`}>{it.name} <CrucibleTag item={it} /></span>
-                    <button className="quiet sm" aria-label="移出对比" onClick={() => onRemove(it)}><X size={13} /></button>
+                    <Button size="sm" variant="ghost" aria-label="移出对比" onClick={() => onRemove(it)}><X size={13} /></Button>
                   </div>
                   <div className="compare-actions">
                     <span>
@@ -109,15 +104,19 @@ export const CompareDialog = ({
                       {' · '}{it.slot_index + 1}
                     </span>
                     {it.kind !== 'scroll' ? (
-                      <button className="sm" disabled={!writable || it.has_unknown_fields} onClick={() => onStageLocks([it], !it.locked)}>
+                      <Button
+                        size="sm"
+                        disabled={!writable || it.has_unknown_fields}
+                        onClick={() => onStageLocks([it], !it.locked)}
+                      >
                         {it.locked ? <Unlock size={12} /> : <Lock size={12} />}
                         {it.locked ? '解锁' : '锁定'}
-                      </button>
+                      </Button>
                     ) : it.scroll_unlocked === false && (
-                      <button className="sm" onClick={() => onReveal(it)}>
+                      <Button size="sm" onClick={() => onReveal(it)}>
                         {isVisible(it) ? <EyeOff size={12} /> : <Eye size={12} />}
                         {isVisible(it) ? '隐藏词条' : '显示词条'}
-                      </button>
+                      </Button>
                     )}
                   </div>
                   <div className="compare-state">
@@ -135,18 +134,20 @@ export const CompareDialog = ({
             </tr>
           </thead>
           <tbody>
-            {comparisonRows(items, isVisible).map(({ label, values, best }) => (
+            {comparisonRows(items, isVisible).map(({ label, values, best, effects, talismans }) => (
               <tr key={label} data-diff={new Set(values).size > 1}>
                 <th scope="row">{label}</th>
                 {values.map((value, i) => (
                   <td key={i} data-empty={value === '—'} data-best={best?.includes(i)}>
-                    {value}
+                    {talismans
+                      ? <EffectLink talisman={talismans[i]}>{value}</EffectLink>
+                      : <ItemEffectLink effect={effects?.[i]}>{value}</ItemEffectLink>}
                   </td>
                 ))}
               </tr>
             ))}
           </tbody>
-        </table>
+        </Table>
       </div>
       <footer className="compare-foot">
         <span>底色标记差异，<strong>绿色</strong>标记同词条较优数值。</span>

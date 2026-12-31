@@ -10,6 +10,7 @@ import {
 } from './builds';
 
 export interface EffectSource {
+  prefix: number;
   sourceLabel: string;
   itemName: string;
   formattedValue: string;
@@ -107,17 +108,18 @@ export function aggregateBuildEffects(params: {
     prefix: number,
     rawValue: number,
     formattedValue: string,
-    source: EffectSource,
+    details: Omit<EffectSource, 'prefix'>,
   ) => {
     const cleanName = name.trim();
     if (!cleanName) return;
+    const source = { ...details, prefix };
 
     const knownFmt = fmtByPrefix.get(prefix);
     const resolvedFmt = knownFmt !== undefined ? knownFmt : inferFormatFromFormatted(formattedValue);
     const nonStacking = isNonStackingEffect(cleanName);
     // Some graded effects also have a "{}" template. Never add their ordinal values.
     const isGrade = /^(?:A{1,3}|[B-F])[+-]?$/.test(formattedValue.trim());
-    const additive = !nonStacking && !isGrade && resolvedFmt !== '' && rawValue > 0;
+    const additive = !nonStacking && !isGrade && formattedValue !== '' && resolvedFmt !== '' && rawValue > 0;
 
     const existing = buckets.get(cleanName);
     if (!existing) {

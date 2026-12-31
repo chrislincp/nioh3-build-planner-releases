@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Badge, Button, Checkbox, Dialog, InfiniteScroll, Input, SegmentedControl, Tabs, type BadgeTone } from '@chrislincp/air-ui';
+import { memo, type ReactNode, type RefObject, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -21,7 +22,7 @@ import {
   ARMOR_PARTS, defaultWarehouseFilters, templateFilters, visibleStarCount, warehouseMatcher,
   type LockFilterMode, type ScrollUnlockFilterMode, type StarFilterMode, type WarehouseFilters, type WarehouseTemplate,
 } from './warehouseFilters';
-import { Dialog } from './Dialog';
+import { ItemEffectLink } from './EffectInfo';
 import {
   buildEnhancedArtOptions,
   EnhancedArtSelect,
@@ -29,8 +30,8 @@ import {
   WeaponMarkSelect,
   WeaponTraitRow,
 } from './WeaponMark';
-import { ItemSummary } from './ItemSummary';
-import { soulReferenceNote, soulTalismanLabels } from '../storage/soulCores';
+import { ItemSummary, talismanLinks } from './ItemSummary';
+import { soulReferenceNote } from '../storage/soulCores';
 import { CompareDialog } from './CompareDialog';
 import { ScrollPlannerDialog } from './ScrollPlannerDialog';
 import { SoulCorePlannerDialog } from './SoulCorePlannerDialog';
@@ -56,8 +57,7 @@ import type {
 
 const BACKPACK_CAPACITY_LIMIT = 2000;
 const STOREHOUSE_CAPACITY_LIMIT = 4000;
-const VIRTUAL_ROW_HEIGHT = 78;
-const VIRTUAL_OVERSCAN = 10;
+const WAREHOUSE_PAGE_SIZE = 60;
 
 interface WarehouseViewProps {
   writable: boolean;
@@ -75,7 +75,8 @@ interface WarehouseViewProps {
   ledger: LockLedger | null;
   stagedUidSet: ReadonlySet<number>;
   stagedLocks: Record<number, StagedLock>;
-  onQuickCleanup: () => void;
+  onQuickCleanup?: () => void;
+  onQuickCleanupNext: () => void;
   externalGraceFilter?: { name: string; token: number } | null;
   externalEnhancedArtFilter?: {
     weaponCategory: string;
@@ -110,7 +111,29 @@ function isTransferableEquipment(it: InventoryItem): boolean {
   return it.location === 'backpack' || it.location === 'storehouse';
 }
 
-export function WarehouseView({
+// 以已测量的整页高度占位。行高随词条和窗口变化，不能用固定行高推算滚动位置。
+const WarehousePage = ({ viewport, selected, children }: {
+  viewport: RefObject<HTMLDivElement | null>;
+  selected: boolean;
+  children: () => ReactNode;
+}) => {
+  const page = useRef<HTMLDivElement>(null);
+  const [spacer, setSpacer] = useState(0);
+  useEffect(() => {
+    const el = page.current!;
+    const observer = new IntersectionObserver(entries => {
+      const entry = entries[entries.length - 1];
+      setSpacer(entry.isIntersecting ? 0 : entry.boundingClientRect.height);
+    }, { root: viewport.current, rootMargin: '800px 0px' });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [viewport]);
+  // 方向键可以跳回远在视口外的选中页。
+  return spacer && !selected ? <div ref={page} style={{ height: spacer }} />
+    : <div ref={page}>{children()}</div>;
+};
+
+export const WarehouseView = memo(function WarehouseView({
   items,
   stats,
   nativeSets,
@@ -125,6 +148,7 @@ export function WarehouseView({
   stagedUidSet,
   stagedLocks,
   onQuickCleanup,
+  onQuickCleanupNext,
   externalGraceFilter,
   externalEnhancedArtFilter,
   onStageLocks,
@@ -161,40 +185,18 @@ export function WarehouseView({
     overflow: number;
   } | null>(null);
 
-  // Virtual scroll state for fixed-height list (no pagination)
+  // Infinite-scroll pagination state (avoids per-pixel re-renders & heavy DOM mounts on filter change)
   const listViewportRef = useRef<HTMLDivElement>(null);
-  const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(560);
-
-  const capacityDialogRef = useRef<HTMLDialogElement>(null);
-  const selectAllRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    const dlg = capacityDialogRef.current;
-    if (!dlg) return;
-    if (capacityAlert && !dlg.open) dlg.showModal();
-    if (!capacityAlert && dlg.open) dlg.close();
-  }, [capacityAlert]);
-
-  useEffect(() => {
-    const el = listViewportRef.current;
-    if (!el) return;
-    setViewportHeight(el.clientHeight || 560);
-    const observer = new ResizeObserver(() => {
-      setViewportHeight(el.clientHeight || 560);
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
+  const [visibleCount, setVisibleCount] = useState(WAREHOUSE_PAGE_SIZE);
 
   useEffect(() => {
     setCheckedKeys([]);
   }, [scope, locationTab]);
 
   useEffect(() => {
+    setVisibleCount(WAREHOUSE_PAGE_SIZE);
     if (listViewportRef.current) {
       listViewportRef.current.scrollTop = 0;
-      setScrollTop(0);
     }
   }, [scope, currentFilters]);
 
@@ -371,13 +373,34 @@ export function WarehouseView({
     search.effectStarOnly !== defaultItemSearch.effectStarOnly ||
     search.matchAnyEffect !== defaultItemSearch.matchAnyEffect;
 
-  // Filter items BEFORE splitting by 背包 / 仓库
+  // Defer heavy filter + sort work so inputs/selects repaint immediately on large inventories.
+  const deferredFilters = useDeferredValue(currentFilters);
+  const isFiltering = deferredFilters !== currentFilters;
+
+  // Filter items BEFORE splitting by 背包 / 仓库 (independent of locationTab so tab switching is instant)
   const filteredBeforeLocation = useMemo(() => {
-    const matches = warehouseMatcher(currentFilters, getItemStyle, isScrollEffectsVisible);
+    const matches = warehouseMatcher(deferredFilters, getItemStyle, isScrollEffectsVisible);
     const res = scopedItems.filter(matches);
-    res.sort(inventoryComparator(currentFilters.sortBy, getVisibleStarCount));
+    res.sort(inventoryComparator(deferredFilters.sortBy, getVisibleStarCount));
     return res;
-  }, [scopedItems, currentFilters, getItemStyle, isScrollEffectsVisible, getVisibleStarCount]);
+  }, [
+    scopedItems,
+    deferredFilters.search,
+    deferredFilters.categoryFilter,
+    deferredFilters.weaponMark,
+    deferredFilters.enhancedArtMode,
+    deferredFilters.enhancedArts,
+    deferredFilters.styleFilter,
+    deferredFilters.minRarity,
+    deferredFilters.minPlus,
+    deferredFilters.starFilter,
+    deferredFilters.lockFilter,
+    deferredFilters.scrollUnlockFilter,
+    deferredFilters.sortBy,
+    getItemStyle,
+    isScrollEffectsVisible,
+    getVisibleStarCount,
+  ]);
 
   const tabCounts = useMemo(() => {
     let backpack = 0;
@@ -391,29 +414,21 @@ export function WarehouseView({
 
   const filtered = useMemo(() => {
     if (!showLocationTabs) return filteredBeforeLocation;
-    return filteredBeforeLocation.filter((it) => it.location === locationTab);
-  }, [filteredBeforeLocation, showLocationTabs, locationTab]);
+    return filteredBeforeLocation.filter((it) => it.location === deferredFilters.locationTab);
+  }, [filteredBeforeLocation, showLocationTabs, deferredFilters.locationTab]);
 
-  // Keep scrollTop valid if filter shrinks list
-  useEffect(() => {
-    if (listViewportRef.current && scrollTop > filtered.length * VIRTUAL_ROW_HEIGHT) {
-      listViewportRef.current.scrollTop = 0;
-      setScrollTop(0);
+  const pages = useMemo(() => {
+    const pages = [];
+    for (let start = 0; start < Math.min(filtered.length, visibleCount); start += WAREHOUSE_PAGE_SIZE) {
+      pages.push(filtered.slice(start, start + WAREHOUSE_PAGE_SIZE));
     }
-  }, [filtered.length, scrollTop]);
-
-  // Virtual scroll window slice
-  const totalListHeight = filtered.length * VIRTUAL_ROW_HEIGHT;
-  const startIndex = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
-  const visibleCount = Math.ceil(viewportHeight / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN * 2;
-  const endIndex = Math.min(filtered.length, startIndex + visibleCount);
-  const virtualItems = filtered.slice(startIndex, endIndex);
-  const topSpacerHeight = startIndex * VIRTUAL_ROW_HEIGHT;
-  const bottomSpacerHeight = Math.max(0, (filtered.length - endIndex) * VIRTUAL_ROW_HEIGHT);
+    return pages;
+  }, [filtered, visibleCount]);
+  const hasMoreItems = visibleCount < filtered.length;
 
   // Selection across ALL filtered items in current tab (simplified 全选!)
   const checkedSet = useMemo(() => new Set(checkedKeys), [checkedKeys]);
-  const selectable = writable || (canTransfer && scope === 'equipment');
+  const selectable = !isFiltering && (writable || (canTransfer && scope === 'equipment'));
   const allSelectableKeys = useMemo(
     () => (scope === 'scrolls' || !selectable ? [] : filtered.filter(it => !it.has_unknown_fields).map(stableKey)),
     [filtered, scope, selectable],
@@ -432,12 +447,6 @@ export function WarehouseView({
   const allChecked =
     allSelectableKeys.length > 0 && checkedItems.length === allSelectableKeys.length;
   const someChecked = checkedItems.length > 0 && !allChecked;
-
-  useEffect(() => {
-    if (selectAllRef.current) {
-      selectAllRef.current.indeterminate = someChecked;
-    }
-  }, [someChecked]);
 
   // Smart lock/unlock batch action: if ALL checked are already locked -> unlock all; otherwise lock all
   const allCheckedLocked = checkedItems.length > 0 && checkedItems.every((it) => it.locked);
@@ -476,12 +485,12 @@ export function WarehouseView({
   };
 
   const handleBatchToggleLock = () => {
-    if (checkedItems.length === 0) return;
+    if (!writable || isFiltering || checkedItems.length === 0) return;
     onStageLocks(checkedItems, !allCheckedLocked, true);
   };
 
   const handleBatchTransfer = (targets: InventoryItem[] = checkedTransferable, clearSelection = true) => {
-    if (!canTransfer || targets.length === 0) return;
+    if (!canTransfer || isFiltering || targets.length === 0) return;
     const overflow = Math.max(0, transferTargetUsed + targets.length - transferTargetLimit);
     if (overflow > 0) {
       setCapacityAlert({
@@ -539,16 +548,16 @@ export function WarehouseView({
     if (filtered.length === 0) return;
     const curIdx = selectedItem ? filtered.findIndex((i) => stableKey(i) === stableKey(selectedItem)) : -1;
     const nextIdx = Math.max(0, Math.min(filtered.length - 1, (curIdx === -1 ? 0 : curIdx) + delta));
-    setSelectedKey(stableKey(filtered[nextIdx]));
-    const el = listViewportRef.current;
-    if (el) {
-      const itemTop = nextIdx * VIRTUAL_ROW_HEIGHT;
-      const itemBottom = itemTop + VIRTUAL_ROW_HEIGHT;
-      if (itemTop < el.scrollTop) el.scrollTop = itemTop;
-      else if (itemBottom > el.scrollTop + el.clientHeight) {
-        el.scrollTop = itemBottom - el.clientHeight;
-      }
+    const nextKey = stableKey(filtered[nextIdx]);
+    if (nextIdx >= visibleCount) {
+      setVisibleCount(Math.min(filtered.length, nextIdx + WAREHOUSE_PAGE_SIZE));
     }
+    setSelectedKey(nextKey);
+    requestAnimationFrame(() => {
+      const container = listViewportRef.current;
+      const target = container?.querySelector<HTMLElement>(`[data-item-key="${CSS.escape(nextKey)}"]`);
+      target?.scrollIntoView({ block: 'nearest' });
+    });
   };
 
   const updateFilters = (patch: Partial<WarehouseFilters>) => {
@@ -590,7 +599,7 @@ export function WarehouseView({
   const selectedUsage = selectedItem ? usageReasons(selectedItem) : [];
   const selectedLedger = selectedItem ? getLedgerEntry(selectedItem.uid) : null;
 
-  const lockSummaryBadge = useMemo(() => {
+  const lockSummaryBadge = useMemo<{label: string; tone: BadgeTone} | null>(() => {
     if (!selectedItem) return null;
     const pending = stagedLocks[selectedItem.uid];
     if (pending && selectedItem.location !== 'scrolls') {
@@ -599,12 +608,12 @@ export function WarehouseView({
         tone: 'accent',
       };
     }
-    if (!selectedItem.locked) return { label: '未锁定', tone: 'muted' };
+    if (!selectedItem.locked) return { label: '未锁定', tone: 'neutral' };
     const origins = selectedLedger?.origins ?? [];
     const workshop = origins.find(o => o.kind === 'workshop');
     if (workshop) return { label: `已锁 · 工坊「${workshop.name}」`, tone: 'accent' };
     if (!origins.length || origins.some(o => o.kind === 'unknown')) {
-      return { label: '已锁定', tone: 'brass' };
+      return { label: '已锁定', tone: 'gold' };
     }
     if (origins.some(o => o.kind === 'rule' && o.templates.includes('快速清理'))) {
       return { label: '已锁 · 快速清理', tone: 'success' };
@@ -612,7 +621,7 @@ export function WarehouseView({
     if (origins.some((o) => o.kind === 'rule') && !origins.some((o) => o.kind === 'manual')) {
       return { label: '已锁 · 规则', tone: 'success' };
     }
-    return { label: '已锁 · 手动', tone: 'brass' };
+    return { label: '已锁 · 手动', tone: 'gold' };
   }, [selectedItem, selectedLedger, stagedLocks]);
 
   return (
@@ -621,43 +630,33 @@ export function WarehouseView({
       <div className="page-header" style={{ marginBottom: '0.65rem' }}>
         <div className="cleanup-entry">
           <h1 style={{ margin: 0 }}>仓库清理</h1>
-          <button type="button" className="sm" onClick={onQuickCleanup}>
+          <Button size="sm" onClick={onQuickCleanupNext}>
             <Brush size={13} /> 快速清理
-          </button>
-          <button
-            type="button"
-            className={`sm warehouse-filter-toggle ${compactFiltersOpen || hasCriteria ? 'primary' : ''}`}
+          </Button>
+          {onQuickCleanup && <Button size="sm" onClick={onQuickCleanup}>快速清理（旧版）</Button>}
+          <Button
+            size="sm"
+            variant={compactFiltersOpen || hasCriteria ? 'primary' : 'secondary'}
+            className="warehouse-filter-toggle"
             aria-expanded={compactFiltersOpen}
-            onClick={() => setCompactFiltersOpen((v) => !v)}
+            onClick={() => setCompactFiltersOpen(v => !v)}
           >
             <SlidersHorizontal size={12} />
             {compactFiltersOpen ? '收起筛选' : hasCriteria ? '筛选条件 · 已启用' : '筛选条件'}
-          </button>
+          </Button>
         </div>
 
-        <div className="segmented" role="group" aria-label="物品大类">
-          <button
-            type="button"
-            aria-pressed={scope === 'equipment'}
-            onClick={() => changeScope('equipment')}
-          >
-            装备 ({scopeCounts.equipment})
-          </button>
-          <button
-            type="button"
-            aria-pressed={scope === 'soul_cores'}
-            onClick={() => changeScope('soul_cores')}
-          >
-            魂核 ({scopeCounts.soul_cores})
-          </button>
-          <button
-            type="button"
-            aria-pressed={scope === 'scrolls'}
-            onClick={() => changeScope('scrolls')}
-          >
-            绘卷 ({scopeCounts.scrolls})
-          </button>
-        </div>
+        <SegmentedControl
+          size="sm"
+          ariaLabel="物品大类"
+          value={scope}
+          onChange={changeScope}
+          options={[
+            { value: 'equipment', label: '装备 (' + scopeCounts.equipment + ')' },
+            { value: 'soul_cores', label: '魂核 (' + scopeCounts.soul_cores + ')' },
+            { value: 'scrolls', label: '绘卷 (' + scopeCounts.scrolls + ')' },
+          ]}
+        />
       </div>
 
       {/* 3-Column Layout */}
@@ -674,22 +673,23 @@ export function WarehouseView({
                 const selected = tpl.id === selectedTemplateId;
                 return (
                   <div key={tpl.id} className="template-row" data-selected={selected}>
-                    <label title={tpl.name}>
-                      <input
-                        type="checkbox"
+                    <span title={tpl.name}>
+                      <Checkbox
+                        size="sm"
                         checked={selected}
                         onChange={() => selectTemplate(selected ? undefined : tpl)}
+                        label={tpl.name}
                       />
-                      <span>{tpl.name}</span>
-                    </label>
-                    <button
-                      type="button"
-                      className="quiet danger-quiet sm"
+                    </span>
+                    <Button
+                      iconOnly
+                      size="xs"
+                      variant="danger-ghost"
                       onClick={() => handleDeleteTemplate(tpl.id)}
                       aria-label={`删除模板 ${tpl.name}`}
                     >
                       <Trash2 size={13} />
-                    </button>
+                    </Button>
                   </div>
                 );
               })}
@@ -700,15 +700,11 @@ export function WarehouseView({
             <div className="section-head" style={{ marginBottom: 0 }}>
               <span>筛选条件</span>
               <div className="filter-actions">
-                <button type="button" className="sm" onClick={() => setShowSaveTemplate(true)}>存为模板</button>
+                <Button size="sm" onClick={() => setShowSaveTemplate(true)}>存为模板</Button>
                 {hasActiveFilters && (
-                  <button
-                    type="button"
-                    className="quiet sm"
-                    onClick={() => selectTemplate()}
-                  >
+                  <Button size="sm" variant="ghost" onClick={() => selectTemplate()}>
                     重置
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>
@@ -788,7 +784,7 @@ export function WarehouseView({
                     label="指定强化武技"
                     options={warehouseEnhancedArtOptions}
                     selected={enhancedArts}
-                    placeholder="搜索神宝强化武技（如 瑞云、拔即斩…）"
+                    placeholder="搜索神宝强化武技…"
                     emptyLabel="当前武器无匹配强化武技"
                     onSelectedChange={(nextArts) => updateFilters({ enhancedArts: nextArts })}
                   />
@@ -812,14 +808,15 @@ export function WarehouseView({
                 onChange={(starFilter) => updateFilters({ starFilter })}
               />
 
-              <label className="field">
-                最低 ＋值
-                <input
+              <label className="air-field">
+                <span className="air-field__label">最低 ＋值</span>
+                <Input
+                  size="sm"
                   type="number"
                   min={0}
                   max={120}
                   value={minPlus}
-                  onChange={(e) => updateFilters({ minPlus: Math.max(0, Number(e.target.value) || 0) })}
+                  onChange={e => updateFilters({ minPlus: Math.max(0, Number(e.target.value) || 0) })}
                 />
               </label>
 
@@ -873,7 +870,7 @@ export function WarehouseView({
               moveSelection(-1);
             } else if (
               (e.key === 'l' || e.key === 'L') &&
-              !e.metaKey && !e.ctrlKey && !e.altKey &&
+              !e.repeat && !isFiltering && !e.metaKey && !e.ctrlKey && !e.altKey &&
               e.target === e.currentTarget &&
               selectedItem && scope !== 'scrolls' && writable && !selectedItem.has_unknown_fields
             ) {
@@ -885,77 +882,62 @@ export function WarehouseView({
           {/* Top Tabs: 背包 vs 仓库 + Inline Select-All */}
           <div className="list-top-controls">
             {showLocationTabs ? (
-              <div className="location-tabs" role="tablist" aria-label="存放位置">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={locationTab === 'backpack'}
-                  onClick={() => setCurrentFilters({ ...currentFilters, locationTab: 'backpack' })}
-                >
-                  <span>背包</span>
-                  <strong>{tabCounts.backpack}</strong>
-                  <span className="location-cap-pill">
-                    {totalBagUsed}/{BACKPACK_CAPACITY_LIMIT}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={locationTab === 'storehouse'}
-                  onClick={() => setCurrentFilters({ ...currentFilters, locationTab: 'storehouse' })}
-                >
-                  <span>仓库</span>
-                  <strong>{tabCounts.storehouse}</strong>
-                  <span className="location-cap-pill">
-                    {totalStorehouseUsed}/{STOREHOUSE_CAPACITY_LIMIT}
-                  </span>
-                </button>
-              </div>
+              <Tabs
+                size="sm"
+                ariaLabel="存放位置"
+                value={locationTab}
+                onChange={locationTab => setCurrentFilters({ ...currentFilters, locationTab })}
+                items={[
+                  {
+                    value: 'backpack',
+                    label: `背包 ${tabCounts.backpack}`,
+                    badge: <span className="location-cap-pill">{totalBagUsed}/{BACKPACK_CAPACITY_LIMIT}</span>,
+                  },
+                  {
+                    value: 'storehouse',
+                    label: `仓库 ${tabCounts.storehouse}`,
+                    badge: <span className="location-cap-pill">{totalStorehouseUsed}/{STOREHOUSE_CAPACITY_LIMIT}</span>,
+                  },
+                ]}
+              />
             ) : (
-              <div className="location-tabs" role="tablist" aria-label="存放位置">
-                <button type="button" role="tab" aria-selected="true">
-                  <span>绘卷</span>
-                  <strong>{filtered.length}</strong>
-                </button>
-              </div>
+              <strong>绘卷 {filtered.length}</strong>
             )}
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0 }}>
               {scope !== 'scrolls' && (
-                <label className="select-all-label">
-                  <input
-                    ref={selectAllRef}
-                    type="checkbox"
-                    checked={allChecked}
-                    disabled={allSelectableKeys.length === 0}
-                    onChange={toggleSelectAll}
-                  />
-                  <span>
-                    {checkedItems.length > 0
+                <Checkbox
+                  size="sm"
+                  checked={allChecked}
+                  indeterminate={someChecked}
+                  disabled={allSelectableKeys.length === 0}
+                  onChange={toggleSelectAll}
+                  label={
+                    checkedItems.length > 0
                       ? `已选 ${checkedItems.length}/${allSelectableKeys.length}`
-                      : `全选 (${allSelectableKeys.length})`}
-                  </span>
-                </label>
+                      : `全选 (${allSelectableKeys.length})`
+                  }
+                />
               )}
               {scope === 'scrolls' && scopeCounts.unrevealed_scrolls > 0 && (
-                <button
-                  type="button"
-                  className={`sm ${revealAllScrolls ? 'primary' : 'quiet'}`}
+                <Button
+                  size="sm"
+                  variant={revealAllScrolls ? 'primary' : 'ghost'}
                   aria-pressed={revealAllScrolls}
                   title={revealAllScrolls ? '点击隐藏所有未解锁绘卷的词条' : '点击显示所有未解锁绘卷的词条'}
                   onClick={() => {
-                    setRevealAllScrolls((prev) => !prev);
+                    setRevealAllScrolls(prev => !prev);
                     setScrollRevealOverrides({});
                   }}
                 >
                   {revealAllScrolls ? <EyeOff size={12} /> : <Eye size={12} />}
                   {revealAllScrolls ? '隐藏未解锁词条' : `显示未解锁词条 (${scopeCounts.unrevealed_scrolls})`}
-                </button>
+                </Button>
               )}
               {compareKeys.length > 0 && (
-                <button type="button" className="sm" onClick={() => setCompareOpen(true)}>
+                <Button size="sm" onClick={() => setCompareOpen(true)}>
                   查看对比 ({compareKeys.length})
-                </button>
+                </Button>
               )}
             </div>
           </div>
@@ -965,35 +947,30 @@ export function WarehouseView({
             <div className="batch-action-bar batch-action-bar-active">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <strong>已勾选 {checkedItems.length} 件</strong>
-                <button type="button" className="quiet sm" onClick={() => setCheckedKeys([])}>
+                <Button size="sm" variant="ghost" onClick={() => setCheckedKeys([])}>
                   取消选择
-                </button>
+                </Button>
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 {scope === 'equipment' && transferOverflow > 0 && (
-                  <span className="tag" data-tone="danger">
+                  <Badge tone="danger">
                     <AlertTriangle size={11} />
                     {transferTargetLabel}超出上限 {transferOverflow} 件（余 {transferTargetRemaining}）
-                  </span>
+                  </Badge>
                 )}
-                <button
-                  type="button"
-                  className="sm"
-                  disabled={!writable}
-                  onClick={handleBatchToggleLock}
-                >
+                <Button size="sm" disabled={!writable || isFiltering} onClick={handleBatchToggleLock}>
                   {allCheckedLocked ? <Unlock size={12} /> : <Lock size={12} />}
                   {allCheckedLocked
                     ? `全部解锁 (${checkedItems.length})`
                     : `全部锁定 (${checkedItems.length})`}
-                </button>
+                </Button>
 
                 {scope === 'equipment' && (
-                  <button
-                    type="button"
-                    className={checkedTransferable.length > 0 && transferOverflow === 0 ? 'primary sm' : 'sm'}
-                    disabled={!canTransfer || checkedTransferable.length === 0}
+                  <Button
+                    size="sm"
+                    variant={checkedTransferable.length > 0 && transferOverflow === 0 ? 'primary' : 'secondary'}
+                    disabled={!canTransfer || isFiltering || checkedTransferable.length === 0}
                     onClick={() => handleBatchTransfer()}
                     title={
                       checkedTransferable.length === 0
@@ -1007,18 +984,18 @@ export function WarehouseView({
                     {locationTab === 'backpack'
                       ? `移入仓库 (${checkedTransferable.length})`
                       : `移入背包 (${checkedTransferable.length})`}
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>
           )}
 
-          {/* Fixed-Height Virtualized List (no pagination) */}
+          {/* Infinite-Scroll Paginated List */}
           <div
             ref={listViewportRef}
             className="item-list item-list-fixed"
             role="listbox"
-            onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+            style={isFiltering ? { opacity: 0.72 } : undefined}
           >
             {filtered.length === 0 ? (() => {
               const otherTab = locationTab === 'backpack' ? 'storehouse' : 'backpack';
@@ -1033,171 +1010,192 @@ export function WarehouseView({
                   </div>
                   <div className="warehouse-empty-actions">
                     {showLocationTabs && otherCount > 0 && (
-                      <button
-                        type="button"
-                        className="primary sm"
+                      <Button
+                        size="sm"
+                        variant="primary"
                         onClick={() => setCurrentFilters({ ...currentFilters, locationTab: otherTab })}
                       >
                         {otherLabel}中有 {otherCount} 件匹配 → 切换查看
-                      </button>
+                      </Button>
                     )}
                     {hasActiveFilters && (
-                      <button type="button" className="sm" onClick={() => selectTemplate()}>
+                      <Button size="sm" onClick={() => selectTemplate()}>
                         重置筛选条件
-                      </button>
+                      </Button>
                     )}
                   </div>
                 </div>
               );
             })() : (
-              <div style={{ minHeight: totalListHeight }}>
-                {topSpacerHeight > 0 && <div style={{ height: topSpacerHeight }} aria-hidden="true" />}
-                {virtualItems.map((it) => {
-                  const key = stableKey(it);
-                  const isSel = selectedItem ? stableKey(selectedItem) === key : false;
-                  const isCmp = compareKeys.includes(key);
-                  const isChk = checkedSet.has(key);
-                  const isStaged = stagedUidSet.has(it.uid);
-                  const unrevealedScroll = isScrollUnrevealed(it);
-                  const scrollVisible = isScrollEffectsVisible(it);
+              <div>
+                {pages.map((page, index) => <WarehousePage key={index} viewport={listViewportRef}
+                  selected={!!selectedKey && page.some(it => stableKey(it) === selectedKey)}>
+                  {() => page.map((it) => {
+                    const key = stableKey(it);
+                    const isSel = selectedItem ? stableKey(selectedItem) === key : false;
+                    const isCmp = compareKeys.includes(key);
+                    const isChk = checkedSet.has(key);
+                    const isStaged = stagedUidSet.has(it.uid);
+                    const unrevealedScroll = isScrollUnrevealed(it);
+                    const scrollVisible = isScrollEffectsVisible(it);
 
-                  return (
-                    <div
-                      key={key}
-                      role="option"
-                      aria-selected={isSel}
-                      className={`item-row r-${Math.min(5, it.rarity)}`}
-                      style={{ height: VIRTUAL_ROW_HEIGHT }}
-                      onClick={() => setSelectedKey(key)}
-                    >
-                      <div className={scope !== 'scrolls' ? 'item-row-with-check' : undefined}>
-                        {scope !== 'scrolls' && (
-                          <div className="row-check-wrap" onClick={(e) => e.stopPropagation()}>
-                            <input
-                              type="checkbox"
-                              disabled={!selectable || it.has_unknown_fields}
-                              checked={isChk && !it.has_unknown_fields}
-                              aria-label={`选择 ${it.name}`}
-                              onChange={() => toggleCheckKey(key)}
-                            />
-                          </div>
-                        )}
+                    return (
+                      <div
+                        key={key}
+                        data-item-key={key}
+                        role="option"
+                        aria-selected={isSel}
+                        className={`item-row r-${Math.min(5, it.rarity)}`}
+                        onClick={() => setSelectedKey(key)}
+                      >
+                        <div className={scope !== 'scrolls' ? 'item-row-with-check' : undefined}>
+                          {scope !== 'scrolls' && (
+                            <div className="row-check-wrap" onClick={(e) => e.stopPropagation()}>
+                              <Checkbox
+                                size="sm"
+                                disabled={!selectable || it.has_unknown_fields}
+                                checked={isChk && !it.has_unknown_fields}
+                                aria-label={`选择 ${it.name}`}
+                                onChange={() => toggleCheckKey(key)}
+                              />
+                            </div>
+                          )}
 
-                        <div style={{ minWidth: 0, display: 'grid', gap: '0.24rem' }}>
-                          <div className="item-row-top">
-                            <div className="item-name-group">
-                              {scope !== 'scrolls' ? (
-                                <button
-                                  type="button"
-                                  className="row-lock-btn"
-                                  data-locked={it.locked ? 'true' : undefined}
-                                  disabled={!writable || it.has_unknown_fields}
-                                  aria-label={it.locked ? `解锁 ${it.name}` : `锁定 ${it.name}`}
-                                  title={!writable ? '锁定不可用，请查看顶部兼容状态' : it.has_unknown_fields ? '含未识别字段，不可变更锁定' : it.locked ? '点击暂存解锁' : '点击暂存锁定'}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onStageLocks([it], !it.locked);
-                                  }}
-                                >
-                                  {it.locked ? <Lock size={13} /> : <Unlock size={13} />}
-                                </button>
-                              ) : (
-                                it.locked ? (
-                                  <Lock size={13} style={{ color: 'var(--gold)' }} />
+                          <div style={{ minWidth: 0, display: 'grid', gap: '0.24rem' }}>
+                            <div className="item-row-top">
+                              <div className="item-name-group">
+                                {scope !== 'scrolls' ? (
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    iconOnly
+                                    disabled={!writable || isFiltering || it.has_unknown_fields}
+                                    aria-label={it.locked ? `解锁 ${it.name}` : `锁定 ${it.name}`}
+                                    title={
+                                      !writable
+                                        ? '锁定不可用，请查看顶部兼容状态'
+                                        : it.has_unknown_fields
+                                          ? '含未识别字段，不可变更锁定'
+                                          : it.locked
+                                            ? '点击暂存解锁'
+                                            : '点击暂存锁定'
+                                    }
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      onStageLocks([it], !it.locked);
+                                    }}
+                                  >
+                                    {it.locked ? <Lock size={13} color="var(--gold)" /> : <Unlock size={13} />}
+                                  </Button>
                                 ) : (
-                                  <Unlock size={13} style={{ color: 'var(--subtle)' }} />
-                                )
-                              )}
-                              <span className={`item-name r-text-${Math.min(5, it.rarity)}`}>{it.name}</span>
-                              {unrevealedScroll && (
-                                <button
-                                  type="button"
-                                  className="scroll-eye-btn"
-                                  data-revealed={scrollVisible ? 'true' : undefined}
-                                  aria-pressed={scrollVisible}
-                                  aria-label={scrollVisible ? '隐藏未解锁词条' : '显示未解锁词条'}
-                                  title={scrollVisible ? '点击隐藏未解锁词条' : '点击显示具体词条'}
-                                  onClick={(e) => {
+                                  it.locked ? (
+                                    <Lock size={13} style={{ color: 'var(--gold)' }} />
+                                  ) : (
+                                    <Unlock size={13} style={{ color: 'var(--subtle)' }} />
+                                  )
+                                )}
+                                <span className={`item-name r-text-${Math.min(5, it.rarity)}`}>{it.name}</span>
+                                {unrevealedScroll && (
+                                  <Button
+                                    className="item-toggle"
+                                    size="xs"
+                                    variant={scrollVisible ? 'subtle' : 'ghost'}
+                                    iconOnly
+                                    aria-pressed={scrollVisible}
+                                    aria-label={scrollVisible ? '隐藏未解锁词条' : '显示未解锁词条'}
+                                    title={scrollVisible ? '点击隐藏未解锁词条' : '点击显示具体词条'}
+                                    onClick={e => {
+                                      e.stopPropagation();
+                                      toggleScrollReveal(it);
+                                    }}
+                                  >
+                                    {scrollVisible ? <EyeOff size={13} /> : <Eye size={13} />}
+                                  </Button>
+                                )}
+                                <span style={{ fontSize: '0.76rem', color: 'var(--muted)', fontVariantNumeric: 'tabular-nums' }}>
+                                  Lv.{it.level}
+                                  {it.plus_value > 0 ? ` (+${it.plus_value})` : ''}
+                                </span>
+                                {sortBy === 'weight' && (it.kind === 'armor' || it.kind === 'accessory') && (
+                                  <Badge tone="neutral">
+                                    {weightLabel(it)}
+                                  </Badge>
+                                )}
+                                {it.kind === 'armor' && armorToughnessLabel(it) && (
+                                  <Badge tone="neutral">
+                                    {armorToughnessLabel(it)}
+                                  </Badge>
+                                )}
+                                {unrevealedScroll && (
+                                  <Badge tone="neutral">
+                                    未解锁
+                                  </Badge>
+                                )}
+                                {it.scroll_remaining_attempts != null && (
+                                  <Badge tone={it.scroll_remaining_attempts === 0 ? 'warning' : 'neutral'}>
+                                    余 {it.scroll_remaining_attempts} 次
+                                  </Badge>
+                                )}
+                              </div>
+
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                                {isStaged && (
+                                  <Badge tone="accent">
+                                    待写入
+                                  </Badge>
+                                )}
+                                {isWorn(it) && (
+                                  <Badge tone="accent">
+                                    穿戴中
+                                  </Badge>
+                                )}
+                                {it.equipped_onmyo_seat && (
+                                  <Badge tone="accent">
+                                    {it.equipped_onmyo_seat}
+                                  </Badge>
+                                )}
+                                {!isWorn(it) &&
+                                  !it.equipped_onmyo_seat &&
+                                  it.referenced_by_sets.length > 0 && (
+                                    <Badge tone="warning">
+                                      配装中
+                                    </Badge>
+                                  )}
+                                <Button
+                                  className="row-compare"
+                                  size="xs"
+                                  variant={isCmp ? 'primary' : 'ghost'}
+                                  aria-pressed={isCmp}
+                                  onClick={e => {
                                     e.stopPropagation();
-                                    toggleScrollReveal(it);
+                                    toggleCompare(key);
                                   }}
                                 >
-                                  {scrollVisible ? <EyeOff size={13} /> : <Eye size={13} />}
-                                </button>
-                              )}
-                              <span style={{ fontSize: '0.76rem', color: 'var(--muted)', fontVariantNumeric: 'tabular-nums' }}>
-                                Lv.{it.level}
-                                {it.plus_value > 0 ? ` (+${it.plus_value})` : ''}
-                              </span>
-                              {sortBy === 'weight' && (it.kind === 'armor' || it.kind === 'accessory') && (
-                                <span className="tag" data-tone="muted">
-                                  {weightLabel(it)}
-                                </span>
-                              )}
-                              {it.kind === 'armor' && armorToughnessLabel(it) && (
-                                <span className="tag" data-tone="muted">
-                                  {armorToughnessLabel(it)}
-                                </span>
-                              )}
-                              {unrevealedScroll && (
-                                <span className="tag" data-tone="muted">
-                                  未解锁
-                                </span>
-                              )}
-                              {it.scroll_remaining_attempts != null && (
-                                <span
-                                  className="tag"
-                                  data-tone={it.scroll_remaining_attempts === 0 ? 'warning' : 'muted'}
-                                >
-                                  余 {it.scroll_remaining_attempts} 次
-                                </span>
-                              )}
+                                  {isCmp ? '已加入' : '对比'}
+                                </Button>
+                              </div>
                             </div>
 
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
-                              {isStaged && (
-                                <span className="tag" data-tone="accent">
-                                  待写入
-                                </span>
-                              )}
-                              {isWorn(it) && (
-                                <span className="tag" data-tone="accent">
-                                  穿戴中
-                                </span>
-                              )}
-                              {it.equipped_onmyo_seat && (
-                                <span className="tag" data-tone="accent">
-                                  {it.equipped_onmyo_seat}
-                                </span>
-                              )}
-                              {!isWorn(it) &&
-                                !it.equipped_onmyo_seat &&
-                                it.referenced_by_sets.length > 0 && (
-                                  <span className="tag" data-tone="warning">
-                                    配装中
-                                  </span>
-                                )}
-                              <button
-                                type="button"
-                                className={`sm row-compare-btn ${isCmp ? 'primary' : 'quiet'}`}
-                                aria-pressed={isCmp}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  toggleCompare(key);
-                                }}
-                              >
-                                {isCmp ? '已加入' : '对比'}
-                              </button>
-                            </div>
+                            <ItemSummary variant="warehouse" item={it} visible={scrollVisible} styleKind={getItemStyle(it)} />
                           </div>
-
-                          <ItemSummary variant="warehouse" item={it} visible={scrollVisible} styleKind={getItemStyle(it)} />
                         </div>
                       </div>
-                    </div>
-                  );
-                })}
-                {bottomSpacerHeight > 0 && <div style={{ height: bottomSpacerHeight }} aria-hidden="true" />}
+                    );
+                  })}
+                </WarehousePage>)}
+                <InfiniteScroll
+                  root={listViewportRef}
+                  rootMargin="260px 0px"
+                  hasMore={hasMoreItems}
+                  count={visibleCount}
+                  label={`加载更多 · 已显示 ${Math.min(visibleCount, filtered.length)} / ${filtered.length} 件`}
+                  onLoadMore={() => setVisibleCount(prev => Math.min(filtered.length, prev + WAREHOUSE_PAGE_SIZE))}
+                />
+                {!hasMoreItems && filtered.length > WAREHOUSE_PAGE_SIZE && (
+                  <div className="list-load-more list-load-end">
+                    已显示全部 {filtered.length} 件
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1218,17 +1216,18 @@ export function WarehouseView({
                   {isScrollUnrevealed(selectedItem) && (() => {
                     const vis = isScrollEffectsVisible(selectedItem);
                     return (
-                      <button
-                        type="button"
-                        className="scroll-eye-btn"
-                        data-revealed={vis ? 'true' : undefined}
+                      <Button
+                        className="item-toggle"
+                        size="xs"
+                        variant={vis ? 'subtle' : 'ghost'}
+                        iconOnly
                         aria-pressed={vis}
                         aria-label={vis ? '隐藏未解锁词条' : '显示未解锁词条'}
                         title={vis ? '点击隐藏未解锁词条' : '点击显示具体词条'}
                         onClick={() => toggleScrollReveal(selectedItem)}
                       >
                         {vis ? <EyeOff size={15} /> : <Eye size={15} />}
-                      </button>
+                      </Button>
                     );
                   })()}
                 </div>
@@ -1249,29 +1248,28 @@ export function WarehouseView({
                     {selectedItem.scroll_painted && <> · 已添画</>}
                   </span>
                   {lockSummaryBadge && (
-                    <span className="tag" data-tone={lockSummaryBadge.tone}>
+                    <Badge tone={lockSummaryBadge.tone}>
                       {lockSummaryBadge.label}
-                    </span>
+                    </Badge>
                   )}
                 </div>
 
                 <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 10 }}>
                   {selectedItem.location !== 'scrolls' && (
-                    <button
-                      type="button"
-                      className={selectedItem.locked ? 'sm' : 'primary sm'}
-                      disabled={!writable || selectedItem.has_unknown_fields}
+                    <Button
+                      size="sm"
+                      variant={selectedItem.locked ? 'secondary' : 'primary'}
+                      disabled={!writable || isFiltering || selectedItem.has_unknown_fields}
                       onClick={() => onStageLocks([selectedItem], !selectedItem.locked)}
                     >
                       {selectedItem.locked ? <Unlock size={11} /> : <Lock size={11} />}
                       {selectedItem.locked ? '解锁' : '锁定'}
-                    </button>
+                    </Button>
                   )}
                   {isTransferableEquipment(selectedItem) && (
-                    <button
-                      type="button"
-                      className="sm"
-                      disabled={!canTransfer || selectedItem.has_unknown_fields}
+                    <Button
+                      size="sm"
+                      disabled={!canTransfer || isFiltering || selectedItem.has_unknown_fields}
                       title={
                         selectedItem.location === 'backpack'
                           ? `暂存移入仓库（当前 ${totalStorehouseUsed}/${STOREHOUSE_CAPACITY_LIMIT}）`
@@ -1281,7 +1279,7 @@ export function WarehouseView({
                     >
                       <ArrowRightLeft size={11} />
                       {selectedItem.location === 'backpack' ? '移入仓库' : '移入背包'}
-                    </button>
+                    </Button>
                   )}
                   {(selectedItem.kind === 'scroll' ||
                     selectedItem.kind === 'soul_core' ||
@@ -1289,9 +1287,9 @@ export function WarehouseView({
                     selectedItem.kind === 'ranged_weapon' ||
                     selectedItem.kind === 'armor' ||
                     selectedItem.kind === 'accessory') && (
-                    <button
-                      type="button"
-                      className={selectedItem.location === 'scrolls' ? 'primary sm' : 'sm'}
+                    <Button
+                      size="sm"
+                      variant={selectedItem.location === 'scrolls' ? 'primary' : 'secondary'}
                       disabled={!canPlan(selectedItem.kind)}
                       title={planDisabledReason?.(selectedItem.kind)}
                       onClick={() => setPlannerItem(selectedItem)}
@@ -1304,12 +1302,12 @@ export function WarehouseView({
                           : selectedItem.grace_name && selectedItem.kind !== 'accessory'
                             ? '洗恩宠 / 加工'
                             : '锻造铺加工池'}
-                    </button>
+                    </Button>
                   )}
                   {sameNameCount > 1 && (
-                    <button type="button" className="sm" onClick={compareAllSameName}>
+                    <Button size="sm" onClick={compareAllSameName}>
                       <Copy size={11} /> 同名对比 ({sameNameCount > 12 ? `12/${sameNameCount}` : sameNameCount})
-                    </button>
+                    </Button>
                   )}
                 </div>
               </div>
@@ -1335,11 +1333,7 @@ export function WarehouseView({
 
               {selectedItem.kind === 'soul_core' && (
                 <div>
-                  <div className="equipment-summary">
-                    {soulTalismanLabels(selectedItem).map(({ seat, label }) => (
-                      <span key={seat} className="soul-talisman">{label}</span>
-                    ))}
-                  </div>
+                  <div className="equipment-summary soul-talismans">{talismanLinks(selectedItem)}</div>
                   <p className="page-desc">{soulReferenceNote}</p>
                 </div>
               )}
@@ -1408,7 +1402,7 @@ export function WarehouseView({
                         style={{ fontSize: '0.83rem' }}
                       >
                         {e.is_star ? '★ ' : ''}
-                        {effectDisplayName(e, selectedItem.rarity)}
+                        <ItemEffectLink effect={e}>{effectDisplayName(e, selectedItem.rarity)}</ItemEffectLink>
                       </div>
                       <div
                         style={{
@@ -1480,9 +1474,11 @@ export function WarehouseView({
 
       {/* Capacity Overflow Alert Dialog */}
       <Dialog
-        ref={capacityDialogRef}
+        open={!!capacityAlert}
+        hideCloseButton
+        ariaLabel="容量提示"
         className="panel"
-        onDismiss={() => setCapacityAlert(null)}
+        onClose={() => setCapacityAlert(null)}
       >
         {capacityAlert && (
           <>
@@ -1502,13 +1498,13 @@ export function WarehouseView({
               </div>
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button type="button" className="primary" onClick={() => setCapacityAlert(null)}>
+              <Button variant="primary" onClick={() => setCapacityAlert(null)}>
                 我知道了
-              </button>
+              </Button>
             </div>
           </>
         )}
       </Dialog>
     </div>
   );
-}
+});

@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     io::Write,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
+    time::SystemTime,
 };
 use tauri::Manager;
 
@@ -56,12 +56,18 @@ impl Policy {
         policy
     }
 
-    fn accept(&mut self, bytes: &[u8], key: &str, cache: Option<&Path>) -> Result<(), String> {
+    fn validate(&self, bytes: &[u8], key: &str) -> Result<Manifest, String> {
         let (next, _) = compat_manifest::verify(bytes, key)?;
-        if !next.is_newer_than(&self.manifest)? {
-            if next.revision < self.manifest.revision {
-                return Err("远程配置较旧，已保留当前版本".into());
-            }
+        if next.revision < self.manifest.revision {
+            return Err("远程配置较旧，已保留当前版本".into());
+        }
+        next.is_newer_than(&self.manifest)?;
+        Ok(next)
+    }
+
+    fn accept(&mut self, bytes: &[u8], key: &str, cache: Option<&Path>) -> Result<(), String> {
+        let next = self.validate(bytes, key)?;
+        if next.revision == self.manifest.revision {
             return Ok(());
         }
         self.manifest = next;
@@ -83,34 +89,21 @@ fn persist(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn download() -> Result<Vec<u8>, String> {
+async fn download(app: &tauri::AppHandle) -> Result<Vec<u8>, String> {
     if PUBLIC_KEY.is_empty() || cfg!(debug_assertions) {
         return Err("开发版使用内置配置".into());
     }
-    let root =
-        crate::updates::download_root(option_env!("NIOH3_RELEASE_REPOSITORY").unwrap_or(""))?;
-    // Use the same TLS provider as tauri-plugin-updater, including on first launch.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|_| "无法初始化兼容配置服务")?;
-    let mut response = client
-        .get(format!("{root}/desktop-stable/compatibility.json"))
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|_| "未能获取远程配置")?;
-    let mut bytes = vec![];
-    while let Some(chunk) = response.chunk().await.map_err(|_| "配置下载中断")? {
-        if bytes.len() + chunk.len() > MAX_BYTES {
-            return Err("兼容配置过大".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    crate::feeds::fetch("compatibility.json", |bytes| {
+        // Reject an invalid or stale source before giving up on the backup.
+        // accept() rechecks under the save lock in case another refresh won.
+        app.state::<AppState>()
+            .policy
+            .lock()
+            .unwrap()
+            .validate(bytes, PUBLIC_KEY)?;
+        Ok(bytes.to_vec())
+    })
+    .await
 }
 
 #[derive(Serialize)]
@@ -130,7 +123,7 @@ struct Projection {
 pub async fn refresh_compatibility(app: tauri::AppHandle) -> Result<Refresh, String> {
     // Never hold the save lock during a network request. Publish the policy and
     // the new projection as a unit, without reopening the file or losing drafts.
-    let downloaded = download().await;
+    let downloaded = download(&app).await;
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         let _save = state.save_task.lock().map_err(|_| "存档任务异常")?;
@@ -141,7 +134,7 @@ pub async fn refresh_compatibility(app: tauri::AppHandle) -> Result<Refresh, Str
                 .unwrap()
                 .accept(&bytes, PUBLIC_KEY, Some(&cache_path()))
         });
-        let message = result.err().unwrap_or_else(|| "已核对 GitHub 配置".into());
+        let message = result.err().unwrap_or_else(|| "已核对在线兼容配置".into());
         let scope = state.current_scope.lock().unwrap().clone();
         let path = state.current_save_path.lock().unwrap().clone();
         let guard = state.snapshot.lock().unwrap();
@@ -178,6 +171,7 @@ pub struct Report {
     pub source: &'static str,
     pub mode: &'static str,
     pub disabled: BTreeMap<Feature, String>,
+    pub planner_warnings: BTreeMap<Feature, &'static str>,
     pub reason: Option<String>,
     #[serde(skip)]
     reload_required: bool,
@@ -216,80 +210,122 @@ pub(super) fn installed_build(archive: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[derive(PartialEq)]
+struct RuleStamp {
+    build: Option<String>,
+    archive: Option<(PathBuf, SystemTime, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum RuleSource {
+    Matched,
+    Local,
+    #[default]
+    Embedded,
+}
+
 #[derive(Default)]
 pub struct RuleCheck {
-    stamp: Option<(PathBuf, SystemTime, u64, String)>,
+    stamp: Option<RuleStamp>,
     temper: Option<TemperRules>,
     scroll: Option<ScrollRules>,
+    temper_source: RuleSource,
+    scroll_source: RuleSource,
+}
+
+// Comparison determines confidence only. Prefer usable local tables even if
+// the game has changed, and fall back independently for each rule family.
+fn resolve_table<T: PartialEq>(
+    build: Option<EmbeddedBuild>,
+    local: Option<T>,
+    embedded: fn(EmbeddedBuild) -> Option<T>,
+    label: fn(&mut T) -> &mut String,
+) -> (Option<T>, RuleSource) {
+    let Some(mut local) = local else {
+        return (
+            embedded(build.unwrap_or(EmbeddedBuild::LATEST)),
+            RuleSource::Embedded,
+        );
+    };
+    let candidates: &[EmbeddedBuild] = match build.as_ref() {
+        Some(known) => std::slice::from_ref(known),
+        None => &[EmbeddedBuild::V3110, EmbeddedBuild::V3020],
+    };
+    // game_build is export metadata, not part of archive_03.bin.
+    let local_label = label(&mut local).clone();
+    for &version in candidates {
+        let Some(mut base) = embedded(version) else {
+            continue;
+        };
+        label(&mut local).clone_from(label(&mut base));
+        if local == base {
+            return (Some(local), RuleSource::Matched);
+        }
+    }
+    *label(&mut local) = local_label;
+    (Some(local), RuleSource::Local)
 }
 
 impl RuleCheck {
-    fn check(&mut self, dir: &Path, build: &str) {
-        let file = dir.join("archive_03.bin");
-        let stamp = file
-            .metadata()
-            .ok()
-            .and_then(|m| Some((file, m.modified().ok()?, m.len(), build.to_owned())));
-        if stamp.is_none() {
-            *self = Self::default();
-            return;
-        }
-        if self.stamp == stamp {
-            return;
-        }
-        let Ok(data) = std::fs::read(dir.join("archive_03.bin")) else {
-            *self = Self::default();
-            return;
+    fn check(&mut self, dir: Option<&Path>, build: Option<&str>) {
+        let archive = dir.and_then(|dir| {
+            let file = dir.join("archive_03.bin");
+            let meta = file.metadata().ok()?;
+            Some((file, meta.modified().ok()?, meta.len()))
+        });
+        let stamp = RuleStamp {
+            build: build.map(str::to_owned),
+            archive,
         };
-        self.match_tables(
+        if self.stamp.as_ref() == Some(&stamp) {
+            return;
+        }
+        let data = stamp
+            .archive
+            .as_ref()
+            .and_then(|(file, ..)| std::fs::read(file).ok());
+        self.resolve_tables(
             build,
-            TemperRules::load_from_archive(&data).ok(),
-            ScrollRules::load_from_archive(&data).ok(),
+            data.as_deref()
+                .and_then(|data| TemperRules::load_from_archive(data).ok()),
+            data.as_deref()
+                .and_then(|data| ScrollRules::load_from_archive(data).ok()),
         );
-        self.stamp = stamp;
+        self.stamp = Some(stamp);
     }
 
-    // Cache the exact bundles that passed comparison. A known installation
-    // must match its own version, even if a different bundle would match.
-    fn match_tables(
+    fn resolve_tables(
         &mut self,
-        build: &str,
-        mut temper: Option<TemperRules>,
-        mut scroll: Option<ScrollRules>,
+        build: Option<&str>,
+        temper: Option<TemperRules>,
+        scroll: Option<ScrollRules>,
     ) {
-        let known = EmbeddedBuild::for_steam_id(build);
-        let candidates: &[EmbeddedBuild] = match known.as_ref() {
-            Some(known) => std::slice::from_ref(known),
-            None => &[EmbeddedBuild::V3110, EmbeddedBuild::V3020],
-        };
-        // The label is export metadata, not part of archive_03.bin.
-        self.temper = temper.as_mut().and_then(|local| {
-            candidates.iter().find_map(|&version| {
-                let base = TemperRules::load_embedded(version).ok()?;
-                local.game_build.clone_from(&base.game_build);
-                (*local == base).then_some(base)
-            })
-        });
-        self.scroll = scroll.as_mut().and_then(|local| {
-            candidates.iter().find_map(|&version| {
-                let base = ScrollRules::load_embedded(version).ok()?;
-                local.game_build.clone_from(&base.game_build);
-                (*local == base).then_some(base)
-            })
-        });
+        let version = build.and_then(EmbeddedBuild::for_steam_id);
+        (self.temper, self.temper_source) = resolve_table(
+            version,
+            temper.filter(|r| !r.items.is_empty() && !r.effects.is_empty()),
+            |v| TemperRules::load_embedded(v).ok(),
+            |r| &mut r.game_build,
+        );
+        (self.scroll, self.scroll_source) = resolve_table(
+            version,
+            scroll.filter(|r| !r.scroll_items.is_empty() && !r.effects.is_empty()),
+            |v| ScrollRules::load_embedded(v).ok(),
+            |r| &mut r.game_build,
+        );
     }
 
     pub(super) fn scroll_for(&self, build: Option<&str>) -> Option<&ScrollRules> {
         self.stamp
             .as_ref()
-            .filter(|s| Some(s.3.as_str()) == build)?;
+            .filter(|s| s.build.as_deref() == build)?;
         self.scroll.as_ref()
     }
 
     pub(super) fn temper_for(&self, build: Option<&str>) -> Option<&TemperRules> {
         self.stamp
             .as_ref()
-            .filter(|s| Some(s.3.as_str()) == build)?;
+            .filter(|s| s.build.as_deref() == build)?;
         self.temper.as_ref()
     }
 }
@@ -300,9 +336,7 @@ pub fn evaluate(state: &AppState, snapshot: &SaveSnapshot, path: &Path) -> Repor
     #[cfg(test)]
     let build = state.test_build.map(str::to_owned).or(build);
     let mut rules = state.rule_check.lock().unwrap();
-    if let (Some(dir), Some(id)) = (&archive, &build) {
-        rules.check(dir, id);
-    }
+    rules.check(archive.as_deref(), build.as_deref());
     let policy = state.policy.lock().unwrap();
     let blocked = if save_paths::is_managed_backup(path) {
         Some("滚动备份仅供查看，请在原存档的工作台回滚")
@@ -331,38 +365,37 @@ fn assess(
         .filter(|(_, r)| r.status == Status::Verified)
         .max_by_key(|(id, _)| id.parse::<u64>().unwrap())
         .map(|(id, _)| id.clone());
-    let mut disabled = BTreeMap::new();
     let mut reason = blocked
-        .or_else(|| {
-            build
-                .is_none()
-                .then_some("无法确认 Steam 游戏版本，仅可浏览")
-        })
-        .or(caps.inventory_error.as_deref())
+        .or(caps
+            .inventory_error
+            .as_deref()
+            .filter(|_| !caps.relocated_inventory_valid))
         .map(str::to_owned);
-    if let Some(rule) = rule {
-        if rule.status == Status::Blocked {
-            reason.get_or_insert("此游戏版本暂不兼容".into());
-        } else if rule.min_client > client {
-            reason.get_or_insert_with(|| format!("请升级至工坊 {} 或更高版本", rule.min_client));
-        }
-        disabled.clone_from(&rule.disabled);
-    }
     if !caps.record_headers_valid {
         reason.get_or_insert("背包或仓库物品记录格式异常".into());
     }
+
+    // Version gates apply to every disk mutation, including rollback. Explicit
+    // feature stops and save structure checks still apply to read-only planners.
+    let write_block = match rule {
+        None if build.is_none() => Some("无法确认 Steam 游戏版本".to_owned()),
+        None => Some("此游戏版本尚未验证".to_owned()),
+        Some(r) if r.status == Status::Blocked => Some("此游戏版本暂不支持写入".to_owned()),
+        Some(r) if r.min_client > client => {
+            Some(format!("请升级至工坊 {} 或更高版本", r.min_client))
+        }
+        _ => caps.inventory_error.clone(),
+    };
+    let mut disabled = rule.map(|r| r.disabled.clone()).unwrap_or_default();
     let mut disable = |feature, message: &str| {
         disabled
             .entry(feature)
             .or_insert_with(|| message.to_owned());
     };
-    // Unknown Steam builds never auto-enable disk writes; read-only planners stay
-    // available when local archive_03.bin rules match the embedded baseline.
-    if rule.is_none() {
-        for feature in [Locks, Transfer, Native] {
-            disable(feature, "新版本尚未验证，已暂禁存档写入");
+    if let Some(message) = &write_block {
+        for feature in [Locks, Transfer, Native, Rollback] {
+            disable(feature, message);
         }
-        disable(Rollback, "新版本尚未验证，已暂禁备份回滚");
     }
     if !caps.write_lock_enabled {
         disable(Locks, "无法核对战斗准备中的物品引用");
@@ -396,20 +429,38 @@ fn assess(
     if !caps.soul_permissions_valid {
         disable(SoulCore, "未识别魂核加工权限表");
     }
-    if build.is_none() || rules.temper.is_none() {
-        disable(Equipment, "未能确认锻造铺规则与内置数据一致");
-        disable(SoulCore, "未能确认魂核规则与内置数据一致");
+    if rules.temper.is_none() {
+        disable(Equipment, "无法读取锻造铺规则");
+        disable(SoulCore, "无法读取魂核规则");
     }
-    if build.is_none() || rules.scroll.is_none() {
-        disable(Scroll, "未能确认绘卷规则与内置数据一致");
+    if rules.scroll.is_none() {
+        disable(Scroll, "无法读取绘卷规则");
     }
     if let Some(error) = &reason {
         disabled = FEATURES.into_iter().map(|f| (f, error.clone())).collect();
     }
+    let mut planner_warnings = BTreeMap::new();
+    for (feature, source) in [
+        (Equipment, rules.temper_source),
+        (SoulCore, rules.temper_source),
+        (Scroll, rules.scroll_source),
+    ] {
+        if disabled.contains_key(&feature) {
+            continue;
+        }
+        let warning = match source {
+            RuleSource::Embedded => "未能读取本机规则，已使用内置规则",
+            RuleSource::Local => "本机规则与内置规则有差异",
+            RuleSource::Matched if caps.relocated_inventory_valid => "当前存档布局未经实机验证",
+            RuleSource::Matched if !verified || write_block.is_some() => "当前游戏版本未经验证",
+            RuleSource::Matched => continue,
+        };
+        planner_warnings.insert(feature, warning);
+    }
     let mode = if disabled.len() == FEATURES.len() {
         reason.get_or_insert("所有写入和规划功能均已停用，请查看兼容详情".into());
         "read_only"
-    } else if verified && disabled.is_empty() {
+    } else if verified && disabled.is_empty() && planner_warnings.is_empty() {
         "verified"
     } else {
         "compatible"
@@ -422,6 +473,7 @@ fn assess(
         source: policy.source,
         mode,
         disabled,
+        planner_warnings,
         reason,
         reload_required: false,
     }
@@ -476,6 +528,7 @@ fn evaluate_session(state: &AppState, snapshot: &SaveSnapshot, path: &Path) -> R
             .into_iter()
             .map(|f| (f, message.to_owned()))
             .collect();
+        report.planner_warnings.clear();
         report.reason = Some(message.to_owned());
         report.mode = "read_only";
         report.reload_required = true;
@@ -541,6 +594,8 @@ mod tests {
             None,
             &RuleCheck {
                 stamp: None,
+                temper_source: RuleSource::Matched,
+                scroll_source: RuleSource::Matched,
                 temper: Some(TemperRules::load_embedded_default().unwrap()),
                 scroll: Some(ScrollRules::load_embedded_default().unwrap()),
             },
@@ -566,8 +621,13 @@ mod tests {
         assert!(unknown.require(Feature::Equipment).is_ok());
         assert!(unknown.require(Feature::SoulCore).is_ok());
         assert!(unknown.require(Feature::Scroll).is_ok());
-        assert_eq!(assess_build(&s, "101").mode, "read_only");
-        assert!(assess_build(&s, "102").reason.unwrap().contains("99.0.0"));
+        for id in ["101", "102"] {
+            let restricted = assess_build(&s, id);
+            assert_eq!(restricted.mode, "compatible");
+            assert!(restricted.disabled.keys().eq(unknown.disabled.keys()));
+            assert_eq!(restricted.planner_warnings.len(), 3);
+        }
+        assert!(assess_build(&s, "102").disabled[&Feature::Native].contains("99.0.0"));
         // Verified build with a single disabled capability degrades to compatible mode.
         s.capabilities.smith_permissions_valid = false;
         let partial = assess_build(&s, "27435997");
@@ -615,8 +675,9 @@ mod tests {
             ..Default::default()
         };
         let absent = assess(&policy, &s, None, None, &rules);
-        assert_eq!(absent.mode, "read_only");
-        assert!(FEATURES.iter().all(|f| absent.require(*f).is_err()));
+        assert_eq!(absent.mode, "compatible");
+        assert!(absent.require(Equipment).is_ok() && absent.require(SoulCore).is_ok());
+        assert!(absent.require(Scroll).is_err());
 
         let unknown = assess(&policy, &s, Some("99999999999".into()), None, &rules);
         assert!(unknown.require(Equipment).is_ok() && unknown.require(SoulCore).is_ok());
@@ -632,6 +693,124 @@ mod tests {
         assert!(unknown.require(Rollback).is_err());
         let no_rules = assess(&policy, &s, unknown.build, None, &RuleCheck::default());
         assert_eq!(no_rules.mode, "read_only");
+    }
+
+    #[test]
+    fn save_only_planning_uses_cached_bundles_and_preserves_local_guards() {
+        use Feature::*;
+        let mut rules = RuleCheck::default();
+        let policy = sample_policy();
+        let mut s = snapshot();
+        for id in [None, Some("99999999"), Some("27435997"), None] {
+            rules.check(None, id);
+            let version = id
+                .and_then(EmbeddedBuild::for_steam_id)
+                .unwrap_or(EmbeddedBuild::LATEST);
+            assert_eq!(
+                rules.temper_for(id).unwrap().game_build,
+                TemperRules::load_embedded(version).unwrap().game_build
+            );
+            assert_eq!(
+                rules.scroll_for(id).unwrap().game_build,
+                ScrollRules::load_embedded(version).unwrap().game_build
+            );
+            assert!(rules.temper_for(Some("other")).is_none());
+            assert!(rules.scroll_for(Some("other")).is_none());
+            let report = assess(&policy, &s, id.map(str::to_owned), None, &rules);
+            assert_eq!(report.mode, "compatible");
+            assert!(report.reason.is_none());
+            for f in [Equipment, SoulCore, Scroll] {
+                assert!(report.require(f).is_ok());
+                assert!(report.planner_warnings[&f].contains("内置规则"));
+            }
+            for f in [Locks, Transfer, Native, Rollback] {
+                assert_eq!(report.require(f).is_ok(), id == Some("27435997"));
+            }
+        }
+
+        let backup = assess(&policy, &s, None, Some("滚动备份"), &rules);
+        assert!(FEATURES.iter().all(|f| backup.require(*f).is_err()));
+        s.capabilities.scroll_layout_valid = false;
+        s.capabilities.soul_permissions_valid = false;
+        let partial = assess(&policy, &s, None, None, &rules);
+        assert!(partial.require(Scroll).is_err() && partial.require(SoulCore).is_err());
+        assert!(partial.require(Equipment).is_ok());
+        s.temper_context = None;
+        let missing_context = assess(&policy, &s, None, None, &rules);
+        assert_eq!(missing_context.mode, "read_only");
+        assert!(missing_context.planner_warnings.is_empty());
+        let mut bad = snapshot();
+        bad.capabilities.record_headers_valid = false;
+        let invalid = assess(&policy, &bad, None, None, &rules);
+        assert!(FEATURES.iter().all(|f| invalid.require(*f).is_err()));
+    }
+
+    #[test]
+    fn tagged_legacy_arrays_allow_predictions_but_never_writes() {
+        use nioh3_core::{checksum::patch_user_checksum, crypto::decrypt_user_save};
+        use Feature::*;
+        let mut plain = decrypt_user_save(&build_synthetic_encrypted_save()).unwrap();
+        let start = 0x176F6E - 12;
+        plain.copy_within(start..0x310000, start - 0x2A0);
+        let parse = |data: &[u8]| parse_user_save(data, "legacy", &synthetic_catalog()).unwrap();
+        patch_user_checksum(&mut plain).unwrap();
+        let mut s = parse(&plain);
+        assert!(s.capabilities.relocated_inventory_valid);
+        assert!(s.capabilities.inventory_error.is_some());
+        assert!(s.capabilities.read_only && !s.capabilities.native_set_write_enabled);
+        s.temper_context = Some(TemperContext::default());
+        s.capabilities.smith_permissions_valid = true;
+        s.capabilities.soul_permissions_valid = true;
+        let report = assess_build(&s, "27435997");
+        assert!(report
+            .planner_warnings
+            .keys()
+            .copied()
+            .eq([Equipment, SoulCore, Scroll]));
+        assert!([Locks, Transfer, Native, Rollback]
+            .iter()
+            .all(|&f| report.require(f).is_err()));
+
+        // Empty storehouses are still identifiable from the array header.
+        plain[0x18D75A..0x270066 - 12].fill(0);
+        patch_user_checksum(&mut plain).unwrap();
+        let empty = parse(&plain);
+        assert!(empty.capabilities.relocated_inventory_valid);
+        assert!(empty.capabilities.read_only);
+        assert!(assess_build(&empty, "27435997").require(Scroll).is_ok());
+
+        plain[start - 0x2A0] ^= 1;
+        assert_eq!(assess_build(&parse(&plain), "27435997").mode, "read_only");
+        patch_user_checksum(&mut plain).unwrap();
+        assert!(!parse(&plain).capabilities.scroll_layout_valid);
+        plain[0x270066 - 12] ^= 1;
+        patch_user_checksum(&mut plain).unwrap();
+        assert_eq!(assess_build(&parse(&plain), "27435997").mode, "read_only");
+    }
+
+    #[test]
+    fn unknown_build_resolves_all_planner_commands_without_authorizing_a_batch() {
+        use Feature::*;
+        let state = AppState {
+            test_build: Some("99999999"),
+            policy: std::sync::Mutex::new(sample_policy()),
+            snapshot: std::sync::Mutex::new(Some(snapshot())),
+            current_save_path: std::sync::Mutex::new(Some(PathBuf::from("copy"))),
+            ..Default::default()
+        };
+        for feature in [Equipment, SoulCore] {
+            assert!(crate::load_or_resolve_temper_rules(&state, feature).is_ok());
+        }
+        assert!(crate::load_or_resolve_scroll_rules(&state).is_ok());
+        let report = current(&state).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "save_scope":"copy", "expected_fingerprint_sha256":"test",
+            "lock_ops":[{"uid":1, "inv_index":2, "set_locked":true}],
+            "transfer_ops":[{"uid":2, "inv_index":3, "direction":"to_storehouse"}]
+        }))
+        .unwrap();
+        assert!(report.check_batch(&request).is_err());
+        assert!(report.require(Rollback).is_err());
     }
 
     #[test]
@@ -752,9 +931,9 @@ mod tests {
         let temper = |v| Some(TemperRules::load_embedded(v).unwrap());
         let scroll = |v| Some(ScrollRules::load_embedded(v).unwrap());
         let report = |id: &str, r: &RuleCheck| assess(&policy, &s, Some(id.into()), None, r);
-        rules.match_tables("27435997", temper(V3020), scroll(V3020));
+        rules.resolve_tables(Some("27435997"), temper(V3020), scroll(V3020));
         assert_eq!(report("27435997", &rules).mode, "verified");
-        rules.match_tables("27649325", temper(V3110), scroll(V3110));
+        rules.resolve_tables(Some("27649325"), temper(V3110), scroll(V3110));
         let current = report("27649325", &rules);
         assert_eq!(current.mode, "verified");
         assert_eq!(current.latest_verified.as_deref(), Some("27649325"));
@@ -765,23 +944,41 @@ mod tests {
             nioh3_core::LATEST_RULES_BUILD
         );
 
-        rules.match_tables("27649325", temper(V3020), scroll(V3110));
+        rules.resolve_tables(Some("27649325"), temper(V3020), scroll(V3110));
         let partial = report("27649325", &rules);
-        assert!(partial.require(Equipment).is_err() && partial.require(SoulCore).is_err());
-        assert!(partial.require(Scroll).is_ok());
-        rules.match_tables("27649325", temper(V3110), scroll(V3020));
-        assert!(report("27649325", &rules).require(Scroll).is_err());
-        rules.match_tables("27435997", temper(V3110), scroll(V3110));
-        assert!(rules.temper.is_none() && rules.scroll.is_none());
+        assert!(partial.disabled.is_empty());
+        assert_eq!(partial.mode, "compatible");
+        assert!(partial
+            .planner_warnings
+            .keys()
+            .copied()
+            .eq([Equipment, SoulCore]));
+        assert_eq!(rules.temper_source, RuleSource::Local);
+        assert_eq!(rules.scroll_source, RuleSource::Matched);
+        rules.resolve_tables(Some("27649325"), temper(V3110), scroll(V3020));
+        let partial = report("27649325", &rules);
+        assert!(partial.disabled.is_empty());
+        assert!(partial.planner_warnings.keys().copied().eq([Scroll]));
+        rules.resolve_tables(Some("27435997"), temper(V3110), scroll(V3110));
+        assert_eq!(rules.temper_source, RuleSource::Local);
+        assert_eq!(rules.scroll_source, RuleSource::Local);
 
         for version in [V3020, V3110] {
-            rules.match_tables("99999999", temper(version), scroll(version));
+            rules.resolve_tables(Some("99999999"), temper(version), scroll(version));
             assert_eq!(report("99999999", &rules).disabled.len(), 4);
         }
         let mut changed = scroll(V3110).unwrap();
         changed.effects[0].val_base ^= 1;
-        rules.match_tables("99999999", None, Some(changed));
-        assert_eq!(report("99999999", &rules).mode, "read_only");
+        for id in [None, Some("99999999")] {
+            rules.resolve_tables(id, None, Some(changed.clone()));
+            assert_eq!(rules.scroll.as_ref(), Some(&changed));
+            assert_eq!(rules.scroll_source, RuleSource::Local);
+            assert_eq!(rules.temper_source, RuleSource::Embedded);
+            let unknown = assess(&policy, &s, id.map(str::to_owned), None, &rules);
+            assert_eq!(unknown.disabled.len(), 4);
+            assert_eq!(unknown.planner_warnings.len(), 3);
+            assert!(unknown.require(Scroll).is_ok());
+        }
     }
 
     #[test]
@@ -793,14 +990,15 @@ mod tests {
             .expect("找不到游戏归档目录");
         let build = installed_build(&dir).unwrap_or_else(|| "未检测到".into());
         let mut rules = RuleCheck::default();
-        rules.check(&dir, &build);
+        rules.check(Some(&dir), Some(&build));
         println!(
             "Build {build} 装备与魂核 {}，绘卷 {}",
-            rules.temper.is_some(),
-            rules.scroll.is_some()
+            rules.temper_source == RuleSource::Matched,
+            rules.scroll_source == RuleSource::Matched
         );
         assert!(
-            rules.temper_for(Some(&build)).is_some() && rules.scroll_for(Some(&build)).is_some(),
+            rules.temper_source == RuleSource::Matched
+                && rules.scroll_source == RuleSource::Matched,
             "归档不可读或存在规则差异，请逐项核对后再标记适配"
         );
         assert!(rules.temper_for(Some("other")).is_none());
@@ -823,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_cache_and_truncated_archive_never_enable_features() {
+    fn invalid_cache_is_rejected_and_truncated_archive_uses_embedded_rules() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("archive_03.bin");
         let mut data = [0u8; 32];
@@ -831,8 +1029,10 @@ mod tests {
         data[8..16].copy_from_slice(&2048u64.to_le_bytes());
         std::fs::write(&file, data).unwrap();
         let mut rules = RuleCheck::default();
-        rules.check(dir.path(), "27435997");
-        assert!(rules.temper.is_none() && rules.scroll.is_none());
+        rules.check(Some(dir.path()), Some("27435997"));
+        assert_eq!(rules.temper_source, RuleSource::Embedded);
+        assert_eq!(rules.scroll_source, RuleSource::Embedded);
+        assert!(rules.temper.is_some() && rules.scroll.is_some());
         let mut policy = Policy::default();
         let rev = policy.manifest.revision;
         let cache = dir.path().join("cached.json");

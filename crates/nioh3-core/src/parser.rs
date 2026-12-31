@@ -266,6 +266,9 @@ pub struct SnapshotCapabilities {
     pub bulk_unlock_enabled: bool,
     pub transfer_enabled: bool,
     pub inventory_error: Option<String>,
+    /// Alternate offsets may be used for prediction only, never for writes or rollback.
+    #[serde(skip)]
+    pub relocated_inventory_valid: bool,
     pub scroll_layout_valid: bool,
     pub record_headers_valid: bool,
     pub soul_permissions_valid: bool,
@@ -863,6 +866,8 @@ fn vacant_record(record: &[u8]) -> bool {
             && record[0x1c..0x28] == [0; 12] && record[0x28..=0x30] == [0xff; 9])
 }
 
+const BAG_HEADER: [u8; 12] = [0xdd, 0x61, 0x8a, 0x93, 0xc4, 0x27, 9, 0, 0xc0, 0x27, 9, 0];
+const SCROLL_HEADER: [u8; 12] = [0x7f, 0x7c, 0x3a, 0xd7, 0x84, 0x6a, 1, 0, 0x80, 0x6a, 1, 0];
 const STOREHOUSE_HEADER: [u8; 12] = [0x50, 0x2a, 0x42, 0xfe, 4, 0x29, 0xe, 0, 0, 0x29, 0xe, 0];
 
 fn transfer_layout_valid(plain: &[u8]) -> bool {
@@ -881,8 +886,7 @@ fn locate_anchors(plain: &[u8], table: Option<usize>) -> Result<LayoutAnchors, P
         ("v3.0.2.0_hint_verified", V302_BAG_HINT, V302_STOREHOUSE_HINT, V302_SCROLL_HINT),
         ("legacy_v2_hint_verified", LEGACY_BAG_HINT, LEGACY_STOREHOUSE_HINT, LEGACY_SCROLL_HINT),
     ] {
-        let tagged_bag = bag_h == V302_BAG_HINT && plain[bag_h - 12..bag_h]
-            == [0xdd, 0x61, 0x8a, 0x93, 0xc4, 0x27, 9, 0, 0xc0, 0x27, 9, 0];
+        let tagged_bag = bag_h == V302_BAG_HINT && plain[bag_h - 12..bag_h] == BAG_HEADER;
         // A tagged array is still identifiable if its only item has a different
         // appearance or mirrored level. Validate each record after parsing.
         let bag_valid = if tagged_bag {
@@ -893,7 +897,7 @@ fn locate_anchors(plain: &[u8], table: Option<usize>) -> Result<LayoutAnchors, P
             score_array_anchor(plain, bag_h, BAG_STRIDE, 400) >= 2
         };
         if bag_valid {
-            let tagged_sh = sh_h == V302_STOREHOUSE_HINT && plain[sh_h - 12..sh_h] == STOREHOUSE_HEADER;
+            let tagged_sh = plain[sh_h - 12..sh_h] == STOREHOUSE_HEADER;
             let sh_off = (tagged_sh || score_array_anchor(plain, sh_h, STOREHOUSE_STRIDE, STOREHOUSE_SLOTS) >= 1)
                 .then_some(sh_h);
             let scr_off = Some(scr_h);
@@ -928,7 +932,8 @@ fn locate_anchors(plain: &[u8], table: Option<usize>) -> Result<LayoutAnchors, P
 
     // Derive storehouse & scrolls relative to backpack (4000 * 0xE8 + 0xC before bag)
     let sh_cand = best_bag.checked_sub(STOREHOUSE_SLOTS * STOREHOUSE_STRIDE + 0x0C);
-    let sh_off = sh_cand.filter(|&o| score_array_anchor(plain, o, STOREHOUSE_STRIDE, STOREHOUSE_SLOTS) >= 1);
+    let sh_off = sh_cand.filter(|&o| plain[o - 12..o] == STOREHOUSE_HEADER
+        || score_array_anchor(plain, o, STOREHOUSE_STRIDE, STOREHOUSE_SLOTS) >= 1);
     let scr_off = sh_off.and_then(|o| o.checked_sub(SCROLL_SLOTS * SCROLL_STRIDE + 0x0C));
 
     Ok(LayoutAnchors {
@@ -1751,10 +1756,16 @@ pub fn parse_user_save(
             || table.is_some_and(|t| t.references_valid(&plain, &native_sets)));
     let transfer_enabled = inventory_valid && anchors.storehouse_offset == Some(V302_STOREHOUSE_HINT)
         && transfer_layout_valid(&plain);
-    let scroll_layout_valid = verified_v302 && anchors.scrolls_offset == Some(V302_SCROLL_HINT)
-        && plain[V302_SCROLL_HINT - 12..V302_SCROLL_HINT]
-            == [0x7f, 0x7c, 0x3a, 0xd7, 0x84, 0x6a, 1, 0, 0x80, 0x6a, 1, 0];
-    let native_writable = inventory_valid && scroll_layout_valid && checked_slots.is_some();
+    // A signature scan alone is insufficient. Check the tagged arrays at the
+    // detected offsets without relaxing the fixed-offset write contract.
+    let bag = anchors.backpack_offset;
+    let relocated_inventory_valid = bag != V302_BAG_HINT && cs.valid && unique_uid_verified
+        && record_headers_valid && plain[bag - 12..bag] == BAG_HEADER
+        && anchors.storehouse_offset.is_some_and(|sh| plain[sh - 12..sh] == STOREHOUSE_HEADER);
+    let scroll_layout_valid = cs.valid && anchors.scrolls_offset
+        .is_some_and(|off| plain[off - 12..off] == SCROLL_HEADER);
+    let native_writable = inventory_valid && verified_v302 && anchors.scrolls_offset == Some(V302_SCROLL_HINT)
+        && scroll_layout_valid && checked_slots.is_some();
 
     let stats = SnapshotStats {
         total_items: items.len(),
@@ -1795,6 +1806,7 @@ pub fn parse_user_save(
         capabilities: SnapshotCapabilities {
             read_only: !can_write_lock && !transfer_enabled,
             inventory_error: inventory_error.map(str::to_owned),
+            relocated_inventory_valid,
             transfer_enabled,
             scroll_layout_valid,
             record_headers_valid,

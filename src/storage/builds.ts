@@ -1,3 +1,4 @@
+import type { Material } from './materials';
 import type { InventoryItem, NativeEdit, NativeEquipmentSet, SetBonusDef } from '../types';
 import { setDisplayName } from './setNames';
 
@@ -81,7 +82,19 @@ export const NIOH3_ATTRIBUTES: readonly AttributeMeta[] = [
   { key: 'magic', index: 6, name: '咒', effect: '阴阳术威力', weapons: ['双刀', '大太刀', '薙刀镰', '忍双刀', '锁镰', '机关棍'] },
 ];
 
+export function isMaterial(m: Material) {
+  return !!m && typeof m.key === 'string' &&
+    typeof m.identity === 'string' &&
+    typeof m.name === 'string' &&
+    typeof m.slot === 'string' &&
+    (m.grace == null || typeof m.grace === 'string') &&
+    (m.toughness == null || Number.isFinite(m.toughness)) &&
+    (m.effects == null ||
+      (typeof m.effects === 'object' && Object.values(m.effects).every(Number.isFinite)));
+}
+
 export interface BuildDraft {
+  targets?: Partial<Record<'samurai' | 'ninja', Material[]>>;
   identities?: Record<string, string>;
   id: string;
   name: string;
@@ -338,8 +351,17 @@ function normalizeDraft(raw: Record<string, unknown>): BuildDraft {
       });
     });
   };
+  const targets = raw.targets as BuildDraft['targets'];
+  if (targets != null) {
+    if (typeof targets !== 'object' || Array.isArray(targets) ||
+      Object.keys(targets).some(key => key !== 'samurai' && key !== 'ninja')) throw new Error('无法读取方案加工目标');
+    for (const entries of Object.values(targets)) {
+      if (!Array.isArray(entries) || !entries.every(isMaterial)) throw new Error('无法读取方案加工目标');
+    }
+  }
   const legacyScroll = typeof raw.scrollKey === 'string' ? raw.scrollKey : null;
   return {
+    ...(targets && {targets}),
     identities: raw.identities && typeof raw.identities === 'object'
       ? raw.identities as Record<string, string> : undefined,
     id: typeof raw.id === 'string' ? raw.id : base.id,
@@ -372,7 +394,8 @@ function normalizeDraft(raw: Record<string, unknown>): BuildDraft {
 export function planStatus({ draft, saved }: BuildPlan) {
   if (!saved) return '临时方案';
   if (draft === saved) return '已保存';
-  const same = draftKeys(draft).every(key => draft.identities?.[key] === saved.identities?.[key]) &&
+  const same = JSON.stringify(draft.targets) === JSON.stringify(saved.targets) &&
+    draftKeys(draft).every(key => draft.identities?.[key] === saved.identities?.[key]) &&
     draft.name === saved.name && draft.note === saved.note &&
     draft.levelLimit === saved.levelLimit &&
     draft.samuraiScrollKey === saved.samuraiScrollKey && draft.ninjaScrollKey === saved.ninjaScrollKey &&
@@ -384,6 +407,12 @@ export function planStatus({ draft, saved }: BuildPlan) {
     NIOH3_ATTRIBUTES.every(({ key }) => draft.attributes[key] === saved.attributes[key]) &&
     draft.shortcuts.every((page, i) => page.every((name, j) => name === saved.shortcuts[i][j]));
   return same ? '已保存' : '未保存修改';
+}
+
+export function withMinimumAttributes(draft: BuildDraft, minimums: BuildDraft['attributes']) {
+  const attributes = { ...draft.attributes };
+  for (const { key } of NIOH3_ATTRIBUTES) attributes[key] = Math.max(minimums[key], attributes[key]);
+  return { ...draft, attributes };
 }
 
 export function copyDraft(source: BuildDraft, name: string): BuildDraft {
@@ -486,7 +515,7 @@ export function importableBuilds(current: BuildPlan[]) {
   const missing = (slots: BuildDraft['samurai'] | BuildDraft['soulCores']) =>
     Object.fromEntries(Object.entries(slots).filter(([, uid]) => uid != null).map(([key]) => [key, -1]));
   const unbound = (draft: BuildDraft): BuildDraft => ({
-    ...draft, identities: undefined,
+    ...draft, identities: undefined, targets: undefined,
     samurai: missing(draft.samurai), ninja: missing(draft.ninja), soulCores: missing(draft.soulCores),
     samuraiScrollKey: draft.samuraiScrollKey ? 'missing' : null,
     ninjaScrollKey: draft.ninjaScrollKey ? 'missing' : null,
@@ -511,7 +540,7 @@ export function clearLegacyBuilds(): boolean {
 
 export function saveBuildLibrary(library: BuildLibrary, scope?: string): boolean {
   try {
-    // 单次写入，确保另存为成功时才同时恢复来源方案、加入新方案。
+    // 单次写入，失败时保留之前的本地方案。
     localStorage.setItem(libraryKey(scope), JSON.stringify(library));
     return true;
   } catch {
@@ -681,4 +710,33 @@ export function computeDraftActiveSets(
     .sort((a, b) => b.effectivePieces - a.effectivePieces || a.name.localeCompare(b.name, 'zh-CN'));
 
   return { hasMinusOne, sets: list, inactiveItems };
+}
+
+export interface BuildAssumptions {
+  powerSkill: boolean;
+  clanToughness: number;
+}
+
+const assumptionsKey = (scope: string) => 'nioh3_build_assumptions_v1:' + scope;
+
+export function loadAssumptions(scope?: string): BuildAssumptions {
+  const defaults = { powerSkill: false, clanToughness: 0 };
+  if (!scope) return defaults;
+  try {
+    const value = JSON.parse(localStorage.getItem(assumptionsKey(scope)) ?? 'null');
+    const bonus = value?.clanToughness;
+    return { powerSkill: value?.powerSkill === true,
+      clanToughness: Number.isInteger(bonus) && bonus > 0 && bonus <= 99 ? bonus : 0 };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveAssumptions(scope: string, value: BuildAssumptions) {
+  try {
+    localStorage.setItem(assumptionsKey(scope), JSON.stringify(value));
+    return true;
+  } catch {
+    return false;
+  }
 }

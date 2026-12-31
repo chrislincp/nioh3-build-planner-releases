@@ -1,8 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod codex;
+use nioh3_core::stat_cap_planner::effect_sources;
 mod compat_manifest;
 mod compatibility;
+mod feeds;
 mod updates;
+mod diagnostics;
+mod feedback;
 mod save_paths;
 mod save_profiles;
 use compat_manifest::Feature;
@@ -60,6 +65,7 @@ struct AppState {
     session_report: Mutex<Option<compatibility::Report>>,
     rule_check: Mutex<compatibility::RuleCheck>,
     update_task: tauri::async_runtime::Mutex<()>,
+    update_download: updates::DownloadControl,
     save_task: Mutex<()>,
     catalog: Mutex<Option<CachedCatalog>>,
     scroll_cancel: Mutex<Option<Arc<AtomicBool>>>,
@@ -101,6 +107,7 @@ struct CodexPayload {
     source: String,
     sets: Vec<SetBonusDef>,
     effects: Vec<EffectTemplateDef>,
+    effect_sources: effect_sources::Index,
     consumables: Vec<String>,
     enhanced_martial_arts: Vec<nioh3_core::stat_cap_planner::EnhancedMartialArtDef>,
     item_count: usize,
@@ -309,7 +316,7 @@ fn build_codex_payload(cat: &GameCatalog) -> CodexPayload {
         .effect_templates
         .values()
         .filter(|e| !e.name.is_empty() && e.name != "备用")
-        .cloned()
+        .map(codex::display_effect)
         .collect();
     effects.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -317,6 +324,7 @@ fn build_codex_payload(cat: &GameCatalog) -> CodexPayload {
         source: cat.source.clone(),
         sets: cat.sets.clone(),
         effects,
+        effect_sources: effect_sources::for_catalog(cat),
         consumables: cat.shortcut_items.clone(),
         enhanced_martial_arts: nioh3_core::stat_cap_planner::list_enhanced_martial_arts(),
         item_count: cat.items.len(),
@@ -504,6 +512,7 @@ fn load_save_path_internal(
     *state.current_scope.lock().unwrap() = Some(scope.clone());
 
     compatibility::project(state, &mut snapshot, &compatibility);
+    diagnostics::loaded(compatibility.build.as_deref(), snapshot.temper_context.as_ref().map(|ctx| ctx.difficulty));
     Ok(OpenResult::Loaded(Box::new(LoadedSnapshotPayload {
         compatibility,
         is_backup_copy: save_paths::is_backup_copy(save_path),
@@ -934,8 +943,7 @@ fn load_or_resolve_scroll_rules(state: &AppState) -> Result<ScrollRules, String>
         .cloned().ok_or_else(|| "游戏归档已变化，请重新读取存档".into())
 }
 
-// These snapshots already passed the installed-build check. Resolve the rules
-// once per snapshot rather than issuing a planner command for each visible row.
+// Use the same resolved rules for finishing previews and route planning.
 fn add_scroll_previews(snapshot: &mut SaveSnapshot, rules: &ScrollRules, catalog: &GameCatalog) {
     for item in snapshot.items.iter_mut().filter(|it| it.scroll_seed.is_some()) {
         let Ok(sim) = ScrollSimState::from_inventory_item(item) else { continue };
@@ -1203,6 +1211,53 @@ fn cancel_equipment_plan(state: State<'_, AppState>) {
     }
 }
 
+// 仅供按套装配装估算普通槽。已计入面板的词条和特殊槽不能重复利用。
+fn available_build_scroll_slot(slot: &FormattedSlot) -> bool {
+    !slot.is_fixed && !slot.is_grace && !slot.is_special_pool
+        && slot.effect_id != 1 && !slot.name.contains("指引")
+        && !matches!(slot.prefix, 17193 | 60609 | 46078)
+}
+
+#[tauri::command]
+async fn build_temper_limits(state: State<'_, AppState>) -> Result<HashMap<String, i32>, String> {
+    let catalog = load_or_resolve_catalog(&state, None)?;
+    let temper = load_or_resolve_temper_rules(&state, Feature::Equipment).ok();
+    let scroll = load_or_resolve_scroll_rules(&state).ok();
+    let snapshot = state.snapshot.lock().unwrap().clone().ok_or("请先载入存档")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut limits = HashMap::new();
+        if temper.is_none() { limits.insert("missing/armor".to_owned(), 1); }
+        if scroll.is_none() { limits.insert("missing/scroll".to_owned(), 1); }
+        for item in &snapshot.items {
+            if item.base_toughness.is_some() && !item.effects.iter().any(|e| e.prefix == 60609) {
+                let Some(rules) = &temper else { continue };
+                let value = nioh3_core::stat_cap_planner::armor_menu_toughness(item, rules, &snapshot) as i32;
+                limits.insert(item.uid.to_string(), value);
+            } else if item.scroll_unlocked == Some(true) {
+                let Some(rules) = &scroll else { continue };
+                let Ok(sim) = ScrollSimState::from_inventory_item(item) else { continue };
+                let Ok(options) = rules.eligible_targets_for_scroll(
+                    sim.item_id, sim.rarity, sim.level, sim.has_special_pool_slot(), &catalog,
+                ) else { continue };
+                let key = format!("scrolls:{}:{}", item.slot_index, item.uid);
+                let free = format_slots(&sim, &[], &catalog).iter()
+                    .filter(|s| available_build_scroll_slot(s)).count() as i32;
+                limits.insert(format!("{key}/slots"), free);
+                for opt in options {
+                    if opt.prefix == 60609 && free > 0 {
+                        limits.insert(key.clone(), opt.max_raw_value);
+                        limits.insert(format!("{key}/min"), opt.min_raw_value);
+                    }
+                    if opt.prefix == 17193 && free > 0 {
+                        limits.insert(format!("{key}/ultimate"), 1);
+                    }
+                }
+            }
+        }
+        limits
+    }).await.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn list_stat_cap_targets_cmd(
     state: State<'_, AppState>,
@@ -1234,6 +1289,7 @@ async fn solve_stat_cap_build_cmd(
 }
 
 fn main() {
+    diagnostics::init();
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState {
@@ -1241,9 +1297,15 @@ fn main() {
             ..Default::default()
         })
         .invoke_handler(tauri::generate_handler![
+            diagnostics::diagnostic_event,
+            diagnostics::previous_panic,
+            feedback::feedback_preview,
+            feedback::submit_feedback,
             compatibility::refresh_compatibility,
             updates::check_desktop_update,
             updates::install_desktop_update,
+            updates::cancel_desktop_update,
+            updates::open_desktop_downloads,
             auto_detect_paths,
             read_slot_levels,
             get_offline_codex,
@@ -1258,6 +1320,7 @@ fn main() {
             list_save_backups,
             rollback_save_backup,
             inspect_scroll_planner,
+            build_temper_limits,
             plan_scroll_route_cmd,
             cancel_scroll_plan,
             inspect_soul_core_planner,

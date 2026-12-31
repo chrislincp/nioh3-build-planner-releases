@@ -1,4 +1,4 @@
-.cleanup-entry, .qc-line, .qc-range, .qc-group-title, .qc-actions, .qc-check, .qc-star-mode label, .qc-toolbar-right {
+.cleanup-entry, .qc-line, .qc-range, .qc-group-title, .qc-actions, .qc-toolbar-right {
   display: flex;
   align-items: center;
   gap: .6rem;
@@ -70,8 +70,6 @@ dialog.panel.quick-cleanup {
   gap: .35rem;
 }
 .qc-star-mode { display: grid; gap: .5rem; border-top: 1px solid var(--line); padding-top: .8rem; }
-.qc-star-mode label, .qc-check { gap: .4rem; cursor: pointer; }
-.qc-star-mode input, .qc-check input { margin: 0; width: .95rem; height: .95rem; accent-color: var(--accent); }
 .qc-priority-list {
   display: flex;
   flex-direction: column;
@@ -93,11 +91,6 @@ dialog.panel.quick-cleanup {
   gap: .2rem;
   font-size: .78rem;
 }
-.qc-priority-rank {
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-  min-width: 1.15rem;
-}
 .qc-priority-name {
   flex: 1;
   min-width: 0;
@@ -105,15 +98,44 @@ dialog.panel.quick-cleanup {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.qc-priority-item button {
-  padding: .15rem .25rem;
-  min-width: 0;
-}
 .qc-results { padding-left: 1rem; }
+.qc-results[hidden] { display: none; }
+.qc-rules[inert] { opacity: .65; }
+.qc-review-title {
+  flex: none;
+  font-size: 1rem;
+  overflow-wrap: anywhere;
+  max-height: 3em;
+  overflow-y: auto;
+}
+.qc-review .air-input-wrap { flex: 1 1 12rem; max-width: 20rem; }
+.qc-review-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: .35rem .8rem;
+  padding: .7rem .85rem;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.qc-review-row + .qc-review-row { border-top: 1px solid var(--line); }
+.qc-review-location { color: var(--muted); }
+.qc-review-name, .quick-cleanup .qc-review-traits {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25rem .6rem;
+}
+.qc-review-traits { grid-column: 1 / -1; }
+@container (width < 41rem) {
+  .qc-review-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .qc-review-name { grid-column: 1 / -1; }
+}
 .qc-range { gap: .45rem; flex-wrap: wrap; }
 .qc-range .field { flex: 1 1 7.2rem; min-width: 6.8rem; }
-.qc-range input { flex: 1.55 1 10rem; min-width: 8.5rem; }
+.qc-range .air-input-wrap { flex: 1.55 1 10rem; min-width: 8.5rem; }
 .qc-list {
+  container-type: inline-size;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -135,27 +157,44 @@ dialog.panel.quick-cleanup {
   border-radius: 0;
   outline-offset: -2px;
 }
-.quick-cleanup button.qc-group-title:hover { background: var(--selected); }
+.quick-cleanup button.qc-group-title:hover {
+  /* 吸顶时保留不透明底色，避免下方装备行透出。 */
+  background-image: linear-gradient(var(--selected), var(--selected));
+}
 .qc-group-title > svg { flex: none; }
 .qc-group-title b { font-weight: 600; }
-.qc-group-title small { margin-left: auto; white-space: nowrap; }
+.qc-group-title > small { margin-left: auto; white-space: nowrap; }
+.qc-group-heading, .qc-weapon-arts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .25rem .4rem;
+  min-width: 0;
+}
+.qc-weapon-traits {
+  display: grid;
+  gap: .25rem .65rem;
+  align-items: center;
+}
+@container (min-width: 50rem) {
+  .qc-weapon-traits { grid-template-columns: 8.2rem minmax(0, 1fr); }
+}
 .qc-item { border-bottom: 1px solid var(--line); }
 .qc-row {
   display: flex;
   align-items: center;
   gap: .4rem;
   padding-right: .6rem;
-  transition: opacity .14s ease, background-color .14s ease;
+  transition: background-color .14s ease;
 }
 .qc-row[data-unchanged=true] {
   opacity: .74;
 }
 .qc-row:hover, .qc-row[data-expanded=true] {
-  opacity: 1;
   background: var(--inset);
 }
-.qc-item-meta {
-  display: inline-flex;
+.quick-cleanup .qc-item-meta {
+  display: flex;
   align-items: center;
   gap: .35rem;
   flex-wrap: wrap;
@@ -206,17 +245,77 @@ dialog.panel.quick-cleanup {
 .qc-summary span svg { vertical-align: -2px; }
 .qc-stars { color: var(--gold-bright); }
 .qc-keep { color: var(--success-ink); }
-.qc-warn { color: var(--warning-ink); }
+.quick-cleanup .qc-warn { color: var(--warning-ink); }
 .qc-detail { padding: .7rem .85rem; font-size: .79rem; }
 .qc-effects { display: flex; gap: .35rem 1rem; flex-wrap: wrap; margin: .6rem 0 1rem; }
 .qc-peer { display: grid; grid-template-columns: 1rem 7.8rem 8rem 1fr; gap: .4rem; padding: .4rem; }
 .qc-peer[data-current=true] { background: var(--selected); border-radius: 6px; }
+@container (width < 40rem) {
+  .quick-cleanup button.qc-summary:has(.qc-weapon-traits) {
+    grid-template-columns: minmax(8rem, 1fr) minmax(0, 1fr) 1rem;
+    row-gap: .3rem;
+  }
+  .qc-weapon-traits { grid-column: 1 / -1; grid-row: 2; }
+  .qc-peer:has(.qc-weapon-arts) > :last-child { grid-column: 2 / -1; }
+}
 .qc-empty { text-align: center; color: var(--muted); margin: 3rem 1rem; }
+.qc-advanced {
+  margin-top: 0;
+  padding-top: .65rem;
+  border-top: 1px solid var(--line);
+}
+.qc-advanced summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem;
+  font-size: .8rem;
+  font-weight: 600;
+  color: var(--text-strong);
+  cursor: pointer;
+}
+.qc-advanced-summary {
+  margin-left: auto;
+  color: var(--muted);
+  font-weight: 400;
+  font-size: .73rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qc-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: .55rem;
+  margin-top: .55rem;
+}
+.qc-inline-number {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .45rem;
+  font-size: .79rem;
+}
+.qc-inline-number .air-input-wrap {
+  width: 5.2rem;
+}
+.qc-group-more {
+  padding: .45rem .85rem;
+  font-size: .75rem;
+  color: var(--muted);
+  background: var(--surface-recessed);
+  border-bottom: 1px solid var(--line);
+  text-align: center;
+}
 .quick-cleanup footer { font-size: .84rem; }
+.quick-cleanup footer > div:first-child { flex: 1 1 16rem; }
+.qc-actions { flex-wrap: wrap; }
 .quick-cleanup footer small { margin-top: .2rem; }
 @media (width < 1100px) {
   .qc-range, .qc-results { gap: .45rem; }
-  .qc-range .dropdown-select { padding-inline: .45rem; font-size: .78rem; }
   .qc-body { grid-template-columns: 15rem minmax(0, 1fr); }
-  .quick-cleanup .segmented button { padding-inline: .55rem; }
 }
+.qc-rule-change { align-items: flex-start; flex: none; font-size: .8rem; gap: .6rem; }
+.qc-diff { flex: 1; min-width: 0; }
+.qc-diff summary { cursor: pointer; color: var(--accent); }
+.qc-diff > div { max-height: 17vh; overflow: auto; line-height: 1.75; }

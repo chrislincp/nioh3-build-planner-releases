@@ -18,7 +18,7 @@ export const soulTalismanLabels = (item: InventoryItem, slot?: SoulCoreSlotKey) 
     const charm = soulTalisman(item, seat);
     const name = seat === 'yin' ? `阴阳符 · ${charm?.name ?? '待核对'}` : charm?.name ?? '使役符 · 待核对';
     const label = charm?.equip_count == null ? name : `${name} ×${charm.equip_count}`;
-    return { seat, label, known: Boolean(charm) };
+    return { seat, label, charm };
   });
 };
 
@@ -78,3 +78,22 @@ export const changeSoulCore = (
 export const requiresSoulCore = (name: string) =>
   name.startsWith('使役符·') || name.startsWith('式神符·') || name === '转移不净的纸人' ||
   (name.endsWith('符') && !name.endsWith('护符') && name !== '护灵招来符');
+
+// 同时换两枚阳魂核，避免交换座位时在中间状态误删快捷键。
+export function applyYangCores(draft: BuildDraft, pair: BuildDraft['soulCores'], items: ItemIndex): BuildDraft {
+  const soulCores = { ...draft.soulCores };
+  for (const key of ['yang_1', 'yang_2'] as const) {
+    const uid = pair[key];
+    if (uid == null) delete soulCores[key];
+    else soulCores[key] = uid;
+  }
+  for (const {key} of SOUL_CORE_SLOTS) {
+    if (key.startsWith('yin_') && soulCores[key] != null &&
+        (soulCores[key] === pair.yang_1 || soulCores[key] === pair.yang_2)) delete soulCores[key];
+  }
+  const before = activeTalismans(draft.soulCores, items);
+  const after = activeTalismans(soulCores, items);
+  const shortcuts = draft.shortcuts.map(page => page.map(name =>
+    name && before.has(name) && !after.has(name) ? null : name));
+  return {...draft, soulCores, shortcuts};
+}

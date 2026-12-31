@@ -1,13 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, EyeOff, X } from 'lucide-react';
-import { Dialog } from './Dialog';
+import { Badge, Button, Checkbox, Dialog, InfiniteScroll } from '@chrislincp/air-ui';
+import { memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Eye, EyeOff, TriangleAlert, X } from 'lucide-react';
+import { styleSummary, swapWarnings } from '../storage/buildComparison';
+import { changeSoulCore } from '../storage/soulCores';
 import {
   SOUL_CORE_SLOTS,
   STYLE_EQUIP_SLOTS,
   getUnmetStatReqs,
   itemFitsEquipSlot,
   scrollStableKey,
-  type BuildDraft,
+  assignEquipSlot, type BuildAssumptions, type BuildDraft,
   type EquipSlotKey,
   type SoulCoreSlotKey,
 } from '../storage/builds';
@@ -30,6 +32,7 @@ import { armorToughnessLabel } from '../storage/growth';
 import { MultiSelectCombobox, Select } from './Select';
 import type { CodexPayload, InventoryItem, ItemLocation } from '../types';
 
+const PICKER_PAGE_SIZE = 60;
 const inventoryLocations = [
   { value: 'all', label: '背包 + 仓库' },
   { value: 'backpack', label: '仅背包' },
@@ -44,6 +47,7 @@ export type PickerTarget =
   | { kind: 'soul_core'; slot: SoulCoreSlotKey; label: string };
 
 interface BuildSlotPickerDialogProps {
+  assumptions: BuildAssumptions;
   target: PickerTarget | null;
   hasSaveLoaded: boolean;
   items: InventoryItem[];
@@ -60,8 +64,22 @@ interface BuildSlotPickerDialogProps {
   onClose: () => void;
 }
 
+// 只试算已渲染的候选，追加下一页时复用已有卡片。
+const PickerWarning = memo(function PickerWarning({ item, describe }: {
+  item: InventoryItem;
+  describe: (item: InventoryItem) => string;
+}) {
+  const warning = describe(item);
+  return warning ? (
+    <div className="picker-warning">
+      <TriangleAlert size={13} aria-hidden="true" />
+      <span>{warning}</span>
+    </div>
+  ) : null;
+});
+
 export function BuildSlotPickerDialog({
-  target,
+  target, assumptions,
   hasSaveLoaded,
   items,
   codex,
@@ -77,6 +95,8 @@ export function BuildSlotPickerDialog({
   onClose,
 }: BuildSlotPickerDialogProps) {
   const [pickerSearch, setPickerSearch] = useState(defaultItemSearch);
+  const deferredSearch = useDeferredValue(pickerSearch);
+  const [visibleCount, setVisibleCount] = useState(PICKER_PAGE_SIZE);
   const [pickerMark, setPickerMark] = useState<WeaponMark>('all');
   const [pickerEnhancedArtMode, setPickerEnhancedArtMode] = useState<EnhancedArtMode>('any');
   const [pickerEnhancedArts, setPickerEnhancedArts] = useState<string[]>([]);
@@ -85,7 +105,6 @@ export function BuildSlotPickerDialog({
   const [pickerLockedOnly, setPickerLockedOnly] = useState(false);
   const { sortBy, setSortBy, options: sortOptions, hint: sortHint } = usePickerSort();
   const pickerListRef = useRef<HTMLDivElement>(null);
-  const pickerDialogRef = useRef<HTMLDialogElement>(null);
 
   const resetPickerFilters = () => {
     setPickerSearch(defaultItemSearch);
@@ -98,19 +117,13 @@ export function BuildSlotPickerDialog({
   };
 
   useEffect(() => {
-    const dlg = pickerDialogRef.current;
-    if (!dlg) return;
-    if (target) {
-      resetPickerFilters();
-      if (!dlg.open) dlg.showModal();
-    } else if (dlg.open) {
-      dlg.close();
-    }
+    if (target) resetPickerFilters();
   }, [target]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setVisibleCount(PICKER_PAGE_SIZE);
     if (pickerListRef.current) pickerListRef.current.scrollTop = 0;
-  }, [sortBy, pickerSearch, pickerLoc, pickerWeapon, pickerMark, pickerEnhancedArtMode, pickerEnhancedArts, pickerLockedOnly, target]);
+  }, [sortBy, deferredSearch, pickerLoc, pickerWeapon, pickerMark, pickerEnhancedArtMode, pickerEnhancedArts, pickerLockedOnly, target]);
 
   const compatibleItems = useMemo(() => {
     if (!target) return [];
@@ -167,11 +180,11 @@ export function BuildSlotPickerDialog({
   ), [compatibleItems, pickerWeapon, pickerMark, isMeleeWeaponSlot, pickerEnhancedArtMode, pickerEnhancedArts, pickerLoc, pickerLockedOnly, target]);
 
   const pickerOptions = useItemSearchOptions(
-    pickerItems, target ? codex : null, isScrollEffectsVisible, pickerSearch.effectStarOnly,
+    pickerItems, target ? codex : null, isScrollEffectsVisible, deferredSearch.effectStarOnly,
   );
 
   const pickerCandidates = useMemo(() => {
-    const matches = itemMatcher(pickerSearch);
+    const matches = itemMatcher(deferredSearch);
     const list = pickerItems.filter((it) => matches(
       it, isScrollEffectsVisible(it),
       target?.kind === 'soul_core' ? target.slot : undefined,
@@ -181,7 +194,40 @@ export function BuildSlotPickerDialog({
       true,
     ));
     return list;
-  }, [pickerItems, target, pickerSearch, sortBy, isScrollEffectsVisible]);
+  }, [pickerItems, target, deferredSearch, sortBy, isScrollEffectsVisible]);
+
+  const describeWarning = useMemo(() => {
+    if (!target || !activeDraft) return null;
+    const sets = codex?.sets ?? [];
+    const styles = target.kind === 'soul_core' ? ['samurai', 'ninja'] as const : [target.style];
+    const baseline = styles.map(style => {
+      const scroll = style === 'samurai' ? samuraiScroll : ninjaScroll;
+      const before = styleSummary(activeDraft, style, itemByUid, scroll, sets, assumptions, 'verified');
+      return { style, scroll, before };
+    });
+    return (item: InventoryItem) => {
+      const nextItems = target.kind === 'scroll' ? itemByUid : new Map(itemByUid).set(item.uid, item);
+      const next = target.kind === 'equip'
+        ? assignEquipSlot(activeDraft, target.style, target.slot, item, nextItems)
+        : target.kind === 'soul_core' ? changeSoulCore(activeDraft, target.slot, item, nextItems)
+        : { ...activeDraft, [target.style === 'samurai' ? 'samuraiScrollKey' : 'ninjaScrollKey']: scrollStableKey(item) };
+      const warnings = [];
+      if (target.kind === 'soul_core') {
+        const lost = activeDraft.shortcuts.flatMap((page, i) => page.filter((name, j) => name && !next.shortcuts[i][j]));
+        if (lost.length) warnings.push('将清空快捷栏中的' + [...new Set(lost)].join('、'));
+        if (activeDraft.soulCores.yang_1 === next.soulCores.yang_1 &&
+            activeDraft.soulCores.yang_2 === next.soulCores.yang_2) return warnings.join('；');
+      }
+      for (const { style, scroll, before } of baseline) {
+        const after = styleSummary(next, style, nextItems, target.kind === 'scroll' ? item : scroll, sets, assumptions, 'verified');
+        const changes = swapWarnings(before, after);
+        if (!changes.length) continue;
+        const prefix = target.kind === 'soul_core' ? (style === 'samurai' ? '武士 · ' : '忍者 · ') : '';
+        warnings.push(prefix + changes.join('，'));
+      }
+      return warnings.join('；');
+    };
+  }, [target, activeDraft, itemByUid, samuraiScroll, ninjaScroll, codex?.sets, assumptions]);
 
   const currentPickerState = useMemo(() => {
     if (!target || !activeDraft) {
@@ -244,11 +290,7 @@ export function BuildSlotPickerDialog({
   );
 
   return (
-    <Dialog
-      ref={pickerDialogRef}
-      className="panel picker-dialog"
-      onDismiss={onClose}
-    >
+    <Dialog open={!!target} hideCloseButton ariaLabel="选择装备" className="panel picker-dialog" onClose={onClose}>
       {target && (() => {
         const pickerHeading = target.kind === 'soul_core'
           ? `${target.label}（${target.slot.startsWith('yang') ? '使役符' : '阴阳符'}）`
@@ -260,13 +302,13 @@ export function BuildSlotPickerDialog({
               <h2 style={{ margin: 0 }}>选择物品：{pickerHeading}</h2>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
                 {currentPickerState.hasRef && (
-                  <button type="button" className="sm danger-quiet" onClick={() => onAssign(null)}>
+                  <Button size="xs" variant="danger-ghost" onClick={() => onAssign(null)}>
                     卸下此槽
-                  </button>
+                  </Button>
                 )}
-                <button type="button" className="quiet sm" onClick={onClose} aria-label="关闭">
+                <Button size="sm" variant="ghost" onClick={onClose} aria-label="关闭">
                   <X size={16} />
-                </button>
+                </Button>
               </div>
             </div>
 
@@ -278,7 +320,7 @@ export function BuildSlotPickerDialog({
               <>
                 {curItem && (
                   <div className="picker-current-bar">
-                    <span className="tag" data-tone="accent">当前已装</span>
+                    <Badge tone="accent">当前已装</Badge>
                     <div className="picker-current-main">
                       <div className="item-name-group">
                         <span className={`item-name r-text-${Math.min(5, curItem.rarity)}`}>{curItem.name}</span>
@@ -347,7 +389,7 @@ export function BuildSlotPickerDialog({
                         placeholder={
                           pickerEnhancedArtMode === 'none'
                             ? '已选「无强化武技」'
-                            : '搜索神宝强化武技（如 瑞云、拔即斩…）'
+                            : '搜索神宝强化武技…'
                         }
                         emptyLabel="当前武器无匹配强化武技"
                         onSelectedChange={(next) => {
@@ -368,35 +410,33 @@ export function BuildSlotPickerDialog({
                   </span>
                   <div className="picker-meta-actions">
                     {target.kind !== 'scroll' && (
-                      <label className="picker-locked-toggle">
-                        <input
-                          type="checkbox"
-                          checked={pickerLockedOnly}
-                          onChange={(e) => setPickerLockedOnly(e.target.checked)}
-                        />
-                        <span>仅看已锁定</span>
-                      </label>
+                      <Checkbox
+                        size="sm"
+                        checked={pickerLockedOnly}
+                        onChange={setPickerLockedOnly}
+                        label="仅看已锁定"
+                      />
                     )}
                     {hasPickerFilters && (
-                      <button type="button" className="quiet sm" onClick={resetPickerFilters}>
+                      <Button size="sm" variant="ghost" onClick={resetPickerFilters}>
                         重置筛选
-                      </button>
+                      </Button>
                     )}
                   </div>
                 </div>
 
-                <div className="picker-list" ref={pickerListRef}>
+                <div className="picker-list" ref={pickerListRef} inert={pickerSearch !== deferredSearch}>
                   {pickerCandidates.length === 0 ? (
                     <div className="picker-empty">
                       <span>当前条件下没有适配此槽位的物品</span>
                       {hasPickerFilters && (
-                        <button type="button" className="sm" onClick={resetPickerFilters}>
+                        <Button size="sm" onClick={resetPickerFilters}>
                           重置筛选
-                        </button>
+                        </Button>
                       )}
                     </div>
                   ) : (
-                    pickerCandidates.map((it) => {
+                    pickerCandidates.slice(0, visibleCount).map((it) => {
                       const isCurrentSlot = it.kind === 'scroll'
                         ? Boolean(curItem && scrollStableKey(curItem) === scrollStableKey(it))
                         : Boolean(curItem && curItem.uid === it.uid);
@@ -417,74 +457,75 @@ export function BuildSlotPickerDialog({
                           key={`${it.location}-${it.slot_index}-${it.uid}`}
                           aria-selected={isCurrentSlot || undefined}
                           className={`item-row r-${Math.min(5, it.rarity)}`}
+                          tabIndex={0}
+                          onKeyDown={e => {
+                            if (e.key === 'Enter' && e.target === e.currentTarget) onAssign(it);
+                          }}
                           onClick={() => onAssign(it)}
                         >
                           <div className="item-row-top">
                             <div className="item-name-group">
                               <span className={`item-name r-text-${Math.min(5, it.rarity)}`}>{it.name}</span>
                               <CrucibleTag item={it} />
-                              {isWorn(it) && <span className="tag" data-tone="accent">穿戴中</span>}
+                              {isWorn(it) && <Badge tone="accent">穿戴中</Badge>}
                               {it.equipped_onmyo_seat && (
-                                <span className="tag" data-tone="accent">存档 · {it.equipped_onmyo_seat}</span>
+                                <Badge tone="accent">存档 · {it.equipped_onmyo_seat}</Badge>
                               )}
                               {unrevealedScroll && (
-                                <button
-                                  type="button"
-                                  className="scroll-eye-btn"
-                                  data-revealed={scrollVisible ? 'true' : undefined}
+                                <Button
+                                  className="item-toggle"
+                                  size="xs"
+                                  variant={scrollVisible ? 'subtle' : 'ghost'}
+                                  iconOnly
                                   aria-pressed={scrollVisible}
                                   aria-label={scrollVisible ? '隐藏未解锁词条' : '显示未解锁词条'}
                                   title={scrollVisible ? '点击隐藏未解锁词条' : '点击显示具体词条'}
-                                  onClick={(e) => {
+                                  onClick={e => {
                                     e.stopPropagation();
                                     toggleScrollReveal(it);
                                   }}
                                 >
                                   {scrollVisible ? <EyeOff size={13} /> : <Eye size={13} />}
-                                </button>
+                                </Button>
                               )}
                               <span style={{ fontSize: '0.76rem', color: 'var(--muted)', fontVariantNumeric: 'tabular-nums' }}>
                                 Lv.{it.level}
                                 {it.plus_value > 0 ? ` (+${it.plus_value})` : ''}
                               </span>
                               {it.kind === 'armor' && armorToughnessLabel(it) && (
-                                <span className="tag" data-tone="muted">
+                                <Badge tone="neutral">
                                   {armorToughnessLabel(it)}
-                                </span>
+                                </Badge>
                               )}
                               {it.location === 'storehouse' && (
-                                <span className="tag" data-tone="muted">
+                                <Badge tone="neutral">
                                   仓库
-                                </span>
+                                </Badge>
                               )}
                               {unrevealedScroll && (
-                                <span className="tag" data-tone="muted">
+                                <Badge tone="neutral">
                                   未解锁
-                                </span>
+                                </Badge>
                               )}
                               {it.scroll_remaining_attempts != null && (
-                                <span
-                                  className="tag"
-                                  data-tone={it.scroll_remaining_attempts === 0 ? 'warning' : 'muted'}
-                                >
+                                <Badge tone={it.scroll_remaining_attempts === 0 ? 'warning' : 'neutral'}>
                                   余 {it.scroll_remaining_attempts} 次
-                                </span>
+                                </Badge>
                               )}
                             </div>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
                               {unmet.length > 0 && (
-                                <span className="tag" data-tone="danger">
+                                <Badge tone="danger">
                                   缺 {unmet.map((u) => `${u.name}${u.missing}`).join('/')}
-                                </span>
+                                </Badge>
                               )}
                               {isCurrentSlot ? (
-                                <span className="tag" data-tone="success">
+                                <Badge tone="success">
                                   当前槽位
-                                </span>
+                                </Badge>
                               ) : otherSlots.length > 0 && (
-                                <span
-                                  className="tag"
-                                  data-tone="warning"
+                                <Badge
+                                  tone="warning"
                                   title={
                                     swapSlot
                                       ? `本方案已占用：${otherSlots.join('、')}（点击将与「${swapSlot}」${curItem ? '互换槽位' : '移动至此槽'}）`
@@ -492,10 +533,11 @@ export function BuildSlotPickerDialog({
                                   }
                                 >
                                   {swapSlot ? `已装于${swapSlot} · ${curItem ? '互换' : '移动'}` : `本方案 · ${otherSlots[0]}${otherSlots.length > 1 ? ` +${otherSlots.length - 1}` : ''}`}
-                                </span>
+                                </Badge>
                               )}
                             </div>
                           </div>
+                          {!isCurrentSlot && describeWarning && <PickerWarning item={it} describe={describeWarning} />}
                           <ItemSummary
                             variant="picker"
                             item={it}
@@ -506,6 +548,14 @@ export function BuildSlotPickerDialog({
                       );
                     })
                   )}
+                  <InfiniteScroll
+                    root={pickerListRef}
+                    rootMargin="260px 0px"
+                    hasMore={visibleCount < pickerCandidates.length}
+                    count={visibleCount}
+                    label={`加载更多 · 已显示 ${visibleCount} / ${pickerCandidates.length} 件`}
+                    onLoadMore={() => setVisibleCount(n => Math.min(n + PICKER_PAGE_SIZE, pickerCandidates.length))}
+                  />
                 </div>
               </>
             )}

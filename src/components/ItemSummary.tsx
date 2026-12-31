@@ -1,6 +1,8 @@
+import { Button } from '@chrislincp/air-ui';
 import type { SoulCoreSlotKey } from '../storage/builds';
 import { effectDisplayName, setDisplayName } from '../storage/setNames';
 import { soulReferenceNote, soulTalismanLabels } from '../storage/soulCores';
+import { EffectLink, ItemEffectLink } from './EffectInfo';
 import { CrucibleTag } from './WeaponMark';
 import type { InventoryItem, StyleKind } from '../types';
 
@@ -15,11 +17,15 @@ interface ItemSummaryProps {
   variant: 'warehouse' | 'slot' | 'picker';
 }
 
-export const ItemSummary = ({ item, visible, styleKind, onInspect, variant, soulSlot }: ItemSummaryProps) => {
-  const charms = soulTalismanLabels(item, soulSlot).map(({ seat, label, known }) => (
-    <span key={seat} className={known ? 'soul-talisman' : 'affix-unknown'} title={known ? soulReferenceNote : undefined}>{label}</span>
+export const talismanLinks = (item: InventoryItem, slot?: SoulCoreSlotKey) =>
+  soulTalismanLabels(item, slot).map(({ seat, label, charm }) => (
+    <span key={seat} className={charm ? 'soul-talisman' : 'affix-unknown'} title={charm ? soulReferenceNote : undefined}>
+      <EffectLink talisman={charm}>{label}</EffectLink>
+    </span>
   ));
 
+export const ItemSummary = ({ item, visible, styleKind, onInspect, variant, soulSlot }: ItemSummaryProps) => {
+  const charms = talismanLinks(item, soulSlot);
   if (variant === 'picker') {
     return (
       <div className="picker-effects">
@@ -37,7 +43,8 @@ export const ItemSummary = ({ item, visible, styleKind, onInspect, variant, soul
               !effect.recognized ? 'affix-unknown' : effect.is_star ? 'affix-star' : undefined
             }>
               {effect.is_grace ? '◆ ' : effect.is_set_bonus ? '◇ ' : ''}
-              {effect.is_star && '★ '}{effectDisplayName(effect, item.rarity)}
+              {effect.is_star && '★ '}
+              <ItemEffectLink effect={effect}>{effectDisplayName(effect, item.rarity)}</ItemEffectLink>
             </span>
             {effect.formatted_value && <strong>{effect.formatted_value}</strong>}
           </div>
@@ -52,11 +59,15 @@ export const ItemSummary = ({ item, visible, styleKind, onInspect, variant, soul
     .filter((effect) => effect.is_star && !effect.is_grace && !effect.is_set_bonus)
     .map((effect) => (
       <span key={effect.slot} className="affix-star" title={effect.finishing_grace_name && effectDisplayName(effect, item.rarity)}>
-        ★ {effect.finishing_grace_name ? effectDisplayName(effect, item.rarity) : effect.name} {effect.formatted_value}
+        <ItemEffectLink effect={effect}>
+          ★ {effect.finishing_grace_name ? effectDisplayName(effect, item.rarity) : effect.name} {effect.formatted_value}
+        </ItemEffectLink>
       </span>
     ));
-  const grace = visible ? item.grace_name : effects.find((effect) => effect.is_grace)?.name;
-  const setName = visible ? item.set_name : effects.find((effect) => effect.is_set_bonus && !effect.is_grace)?.name;
+  const graceEffect = effects.find(effect => effect.is_grace);
+  const setEffect = effects.find(effect => effect.is_set_bonus && !effect.is_grace);
+  const grace = visible ? item.grace_name : graceEffect?.name;
+  const setName = visible ? item.set_name : setEffect?.name;
   const set = setName && setDisplayName(setName, item.rarity === 5);
   const hasWeaponTraits = variant === 'warehouse' && Boolean(item.is_crucible || item.enhanced_martial_art_name);
   const hasMetaRow = Boolean(
@@ -79,22 +90,26 @@ export const ItemSummary = ({ item, visible, styleKind, onInspect, variant, soul
           )}
           {hasWeaponTraits && <CrucibleTag item={item} />}
           {charms}
-          {grace && <span className="affix-grace" title={grace}>◆ {grace}</span>}
-          {set && <span className="affix-set" title={set}>◇ {set}</span>}
+          {grace && (
+            <span className="affix-grace" title={grace}>◆ <ItemEffectLink effect={graceEffect}>{grace}</ItemEffectLink></span>
+          )}
+          {set && (
+            <span className="affix-set" title={set}>◇ <ItemEffectLink effect={setEffect}>{set}</ItemEffectLink></span>
+          )}
           {variant === 'warehouse' && stars}
           {onInspect && (
-            <button
-              type="button"
-              className="quiet sm"
+            <Button
+              size="sm"
+              variant="ghost"
               aria-label={`查看${item.name}的全部词条`}
               aria-haspopup="dialog"
-              onClick={(e) => {
+              onClick={e => {
                 e.stopPropagation();
                 onInspect();
               }}
             >
               词条
-            </button>
+            </Button>
           )}
         </div>
       )}

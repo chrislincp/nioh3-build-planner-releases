@@ -1,3 +1,4 @@
+import { Badge } from '@chrislincp/air-ui';
 import type { EnhancedMartialArtDef, InventoryItem, NativeSetItemRef } from '../types';
 import { Select, type SelectOption } from './Select';
 
@@ -161,22 +162,14 @@ export function CrucibleTag({ item }: { item: InventoryItem | NativeSetItemRef }
   return (
     <>
       {item.is_crucible && (
-        <span
-          className="tag"
-          data-tone="danger"
-          title={crucibleArt ? `地狱武器 · 地狱武技：${crucibleArt}` : '地狱武器'}
-        >
+        <Badge tone="danger" title={crucibleArt ? `地狱武器 · 地狱武技：${crucibleArt}` : '地狱武器'}>
           地狱{crucibleArt ? `·${crucibleArt}` : ''}
-        </span>
+        </Badge>
       )}
       {enhanced && (
-        <span
-          className="tag"
-          data-tone="ethereal"
-          title={`神宝强化武技：${enhanced}（使用期间随武器爱用度提升武技性能）`}
-        >
+        <Badge tone="gold" title={`神宝强化武技：${enhanced}（使用期间随武器爱用度提升武技性能）`}>
           强化·{enhanced}
-        </span>
+        </Badge>
       )}
     </>
   );

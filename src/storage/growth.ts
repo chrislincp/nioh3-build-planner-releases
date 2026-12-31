@@ -143,6 +143,8 @@ export function loadStats(weight: number | null, limit: number, canReachAA: bool
 
 export interface GrowthInput {
   draft: BuildDraft;
+  powerSkill?: boolean;
+  clanToughness?: number;
   style: Style;
   itemByUid: ReadonlyMap<number, InventoryItem>;
   scroll: InventoryItem | null;
@@ -151,7 +153,7 @@ export interface GrowthInput {
 
 const tenth = (n: number) => Math.round(n * 10) / 10;
 
-export function estimateGrowth({ draft, style, itemByUid, scroll, sets }: GrowthInput) {
+export function estimateGrowth({ draft, style, itemByUid, scroll, sets, powerSkill, clanToughness = 0 }: GrowthInput) {
   const a = draft.attributes;
   const totals = new Map<number, number>();
   const raw = (prefix: number) => totals.get(prefix) ?? 0;
@@ -195,7 +197,7 @@ export function estimateGrowth({ draft, style, itemByUid, scroll, sets }: Growth
     }
   }
 
-  const limit = Math.round(curve(a.stamina, capacity[style]) * (1 + raw(46078) / 1000));
+  const limit = Math.round(baseWeightCapacity(a.stamina, style) * (1 + (powerSkill ? .1 : 0) + raw(46078) / 1000));
   const canReachAA = a.stamina >= 150 && totals.has(ULTIMATE_STAMINA_PREFIX);
   let toughnessBase = 0;
   for (const slot of STYLE_EQUIP_SLOTS) {
@@ -205,7 +207,7 @@ export function estimateGrowth({ draft, style, itemByUid, scroll, sets }: Growth
     const item = itemByUid.get(uid);
     if (item?.base_toughness) toughnessBase += item.base_toughness;
   }
-  const toughnessBonus = raw(TOUGHNESS_PREFIX);
+  const toughnessBonus = raw(TOUGHNESS_PREFIX) + clanToughness;
   const toughness = toughnessBase + toughnessBonus;
   return {
     life: Math.round((life(a) + raw(45494)) * (1 + raw(53707) / 1000)),

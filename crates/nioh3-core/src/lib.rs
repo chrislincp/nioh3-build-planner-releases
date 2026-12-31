@@ -256,14 +256,31 @@ mod tests {
     }
 
     #[test]
+    fn embedded_set_names_resolve_plain_and_numbered_targets() {
+        for build in [crate::EmbeddedBuild::V3020, crate::EmbeddedBuild::V3110] {
+            let cat = crate::lfmb::GameCatalog::load_embedded(build).unwrap();
+            for set in &cat.sets {
+                for b in &set.bonuses {
+                    assert!(
+                        !b.name.is_empty() && !b.name.contains('{') && !b.name.contains("待核对"),
+                        "{} / {}: {}", set.name, b.prefix, b.name
+                    );
+                }
+            }
+            let set = cat.sets.iter().find(|s| s.set_id == 31086).unwrap();
+            let bonus = set.bonuses.iter().find(|b| b.pieces == 7).unwrap();
+            assert_eq!((bonus.prefix, bonus.raw_value), (51247, 1));
+            assert_eq!(bonus.name, "敌人陷入微弱狱光时赋予造成伤害增加");
+            assert!(bonus.formatted.is_empty());
+            let template = &cat.effect_templates[&bonus.prefix];
+            assert_eq!(template.name, bonus.name);
+            assert_eq!(template.desc, "以近距离攻击使敌人陷入微弱狱光时，有一定概率赋予自身正面效果“造成伤害增加”。");
+        }
+    }
+
+    #[test]
     fn embedded_set_targets_match_build_27435997() {
         let cat = crate::lfmb::GameCatalog::load_embedded_default().unwrap();
-        for set in &cat.sets {
-            for b in &set.bonuses {
-                assert!(!b.name.is_empty() && !b.name.contains("{}") && !b.name.contains("待核对"),
-                    "{} / {}: {}", set.name, b.prefix, b.name);
-            }
-        }
         // All 27 affected tiers, including repeated piece counts and shared prefixes.
         for (set_id, pieces, prefix, raw, name) in [
             (36871, 7, 43324, 300, "苦无造成的伤害"),
@@ -369,17 +386,17 @@ mod tests {
         assert_eq!(value(58516, 17), "AAA+");
         assert_eq!(value(18370, 25), "AAA+");
         assert_eq!(value(39520, 20), "AAA+");
-        assert_eq!(value(9082, 1), "+0.1%");
+        assert_eq!(value(9082, 1), "D"); // 梦想一刀 2 件
         assert_eq!(value(32532, 2), "D+");
         assert_eq!(value(24275, 19), "AAA+"); // 狱卒鬼（焦热）Lv.170（+6）
         assert_eq!(value(60609, 15), "+15"); // 同一魂核的坚忍度
         assert_eq!(value(47840, 20), "AAA+");
         assert_eq!(value(6173, 10), "+10");
-        assert_eq!(value(39367, 99), "99");
+        assert_eq!(value(39367, 99), ""); // 未知评级不展示内部序号
         assert_eq!(value(11665, 6), "6");
         assert_eq!(value(11665, 0), "");
         assert_eq!(value(55337, 35), "+3.5%");
-        assert_eq!(value(13758, 150), "150");
+        assert_eq!(value(13758, 150), ""); // 智之深奥的发动条件在说明中
 
         for (set, pieces, prefix, raw, grade) in [
             ("东国无双的荣耀", 5, 13472, 5, "C+"),
@@ -394,6 +411,76 @@ mod tests {
                 .unwrap();
             assert_eq!(bonus.raw_value, raw);
             assert_eq!(bonus.formatted, grade);
+        }
+    }
+
+    #[test]
+    fn gear_soul_core_and_scroll_values_keep_hidden_parameters_and_grades_distinct() {
+        use crate::{lfmb::GameCatalog, scroll_sim::ScrollRules, temper_rules::TemperRules, EmbeddedBuild};
+        for build in [EmbeddedBuild::V3020, EmbeddedBuild::V3110] {
+            let cat = GameCatalog::load_embedded(build).unwrap();
+            let temper = TemperRules::load_embedded(build).unwrap();
+            let scroll = ScrollRules::load_embedded(build).unwrap();
+            for (id, expected_raw, expected_text) in [
+                (48440, 5, ""), (6642, 5, ""), // 追击和近身刺击增加灵力，武器和魂核
+                (8840, 20, "AAA+"), (49039, 21, "AAA+"), // 装备星号词条
+                (18571, 21, "AAA+"), (35275, 21, "AAA+"), // 魂核增灵
+            ] {
+                let effect = temper.effect(id).unwrap();
+                let raw = temper.compute_effect_value(effect, 100, 200, 5, false);
+                assert_eq!(raw, expected_raw, "{id}");
+                let tpl = &cat.effect_templates[&effect.group_key];
+                assert_eq!(tpl.format_value(raw as u32), expected_text, "{}", tpl.name);
+            }
+            for (id, expected_raw, expected_text) in [(17991, 18, "AAA+"), (28138, 150, "")] {
+                let effect = scroll.effect(id).unwrap();
+                let (_, max) = scroll.value_range(effect, 5, 200);
+                assert_eq!(max, expected_raw, "{id}");
+                let tpl = &cat.effect_templates[&effect.group_key];
+                assert_eq!(tpl.format_value(max as u32), expected_text, "{}", tpl.name);
+            }
+        }
+    }
+
+    #[test]
+    fn display_values_match_the_set_and_item_effect_catalogs() {
+        use crate::EmbeddedBuild::{V3020, V3110};
+        for build in [V3020, V3110] {
+            let cat = crate::lfmb::GameCatalog::load_embedded(build).unwrap();
+            let rows: Vec<_> = cat.sets.iter()
+                .filter(|s| s.name != "备用")
+                .flat_map(|s| &s.bonuses)
+                .collect();
+            let (mut names, mut grades, mut numbers) = (0, 0, 0);
+            for b in &rows {
+                if b.formatted.is_empty() {
+                    names += 1;
+                } else if b.formatted.starts_with(['A', 'B', 'C', 'D']) {
+                    grades += 1;
+                } else {
+                    numbers += 1;
+                }
+                // 只有五种明确使用整数占位符的恢复效果会在套装中显示无符号数字。
+                if !b.formatted.is_empty() && b.formatted.bytes().all(|c| c.is_ascii_digit()) {
+                    assert!(matches!(b.prefix, 21160 | 5367 | 11665 | 24867 | 61630), "{b:?}");
+                }
+            }
+            assert_eq!((names, grades, numbers), (138, 92, 405));
+            for (prefix, raw, expected) in [
+                (27768, 50, ""), (27768, 180, ""), (43000, 140, ""), (53059, 100000, ""),
+                (59164, 1, ""), (9082, 1, "D"), (21160, 100, "100"), (21164, 8, "B+"),
+            ] {
+                let b = rows.iter().find(|b| b.prefix == prefix && b.raw_value == raw).unwrap();
+                assert_eq!(b.formatted, expected, "{}", b.name);
+            }
+            for tpl in cat.effect_templates.values() {
+                if tpl.fmt.is_empty() {
+                    assert!(tpl.format_value(150).is_empty(), "{}", tpl.name);
+                }
+            }
+            assert!(!cat.effect_templates[&9082].is_additive_format());
+            assert!(cat.effect_templates[&11665].is_additive_format());
+            assert_eq!(cat.effect_templates[&14522].format_value(1), "-1");
         }
     }
 }

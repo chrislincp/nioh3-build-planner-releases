@@ -1,3 +1,4 @@
+import { Badge, Input } from '@chrislincp/air-ui';
 import { useState } from 'react';
 import { STYLE_EQUIP_SLOTS } from '../storage/builds';
 import { estimateGrowth, loadStats, type GrowthInput } from '../storage/growth';
@@ -33,10 +34,14 @@ function GrowthColumn({ style, stats }: { style: GrowthInput['style']; stats: Re
       <span>{stats.duration.toFixed(1)}</span>
       <span>{stats.power}</span>
       <span className="growth-mass">{stats.weight == null ? '—' : (stats.weight / 10).toFixed(1)}</span>
-      <input
-        type="number" min="0" max="999" step="0.1"
+      <Input
+        size="sm"
+        type="number"
+        min="0"
+        max="999"
+        step="0.1"
         aria-label={name + '防具和饰品总重量'}
-        aria-invalid={override !== '' && !valid}
+        invalid={override !== '' && !valid}
         title="可填游戏显示的总重量，留空自动计算。更换防具或饰品后清空。"
         placeholder="自动"
         value={override}
@@ -61,7 +66,7 @@ export function GrowthPanel(props: Props) {
 
   return (
     <details className="growth-panel" open={expanded}>
-      <summary>能力成长 <span className="tag" data-tone="muted">估算</span></summary>
+      <summary>能力成长 <Badge tone="neutral">估算</Badge></summary>
       <div className="growth-table">
         <div className="growth-column">
           <strong>属性</strong>
