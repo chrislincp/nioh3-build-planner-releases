@@ -2145,10 +2145,12 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nioh3-build-planner"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.23.1",
  "futures-util",
+ "getrandom 0.4.4",
+ "hex",
  "minisign-verify",
  "nioh3-core",
  "reqwest",
@@ -2163,6 +2165,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "uuid",
  "windows-sys 0.61.2",
  "winreg",
 ]

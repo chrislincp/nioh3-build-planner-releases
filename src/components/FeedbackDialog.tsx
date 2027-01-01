@@ -23,11 +23,23 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { copyText } from '../clipboard';
+import {
+  FEEDBACK_HISTORY_PAGE_SIZE,
+  feedbackHistoryPageCount,
+  FEEDBACK_TYPE_LABELS,
+  formatFeedbackTime,
+  type FeedbackHistoryItem,
+  type FeedbackHistoryPage,
+  type FeedbackType,
+} from '../feedback';
 import { MAX_IMAGES, MAX_IMAGE_MIB, prepareScreenshot } from '../feedbackImages';
+import { FeedbackBadge } from './FeedbackBadge';
+import { FeedbackHistoryPanel } from './FeedbackHistoryPanel';
 import './feedbackDialog.css';
 
 export interface FeedbackForm {
-  type: 'bug' | 'data' | 'suggestion' | 'other';
+  type: FeedbackType;
   description: string;
   contact: string;
   images: File[];
@@ -42,6 +54,8 @@ export interface FeedbackSaveInfo {
   modifiedAt: string;
 }
 
+type FeedbackDialogTab = 'compose' | 'history';
+
 export interface FeedbackDialogProps {
   info: Record<string, string>;
   context?: string;
@@ -50,6 +64,9 @@ export interface FeedbackDialogProps {
   logs: string;
   onClose: () => void;
   onSubmit: (form: FeedbackForm) => Promise<string>;
+  unread: ReadonlyMap<string, number>;
+  onRead: (key: string) => void;
+  onLoadHistory: (page: number) => Promise<FeedbackHistoryPage>;
 }
 
 interface ImageAttachment {
@@ -63,12 +80,9 @@ const MAX_DESCRIPTION_LENGTH = 4000;
 const MAX_CONTACT_LENGTH = 200;
 const IMAGE_ACCEPT_ATTR = 'image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp';
 
-const FEEDBACK_TYPES: readonly { value: FeedbackForm['type']; label: string }[] = [
-  { value: 'bug', label: '功能异常' },
-  { value: 'data', label: '数据错误' },
-  { value: 'suggestion', label: '功能建议' },
-  { value: 'other', label: '其他' },
-];
+const FEEDBACK_TYPES = (Object.keys(FEEDBACK_TYPE_LABELS) as FeedbackType[]).map(value => ({
+  value, label: FEEDBACK_TYPE_LABELS[value],
+}));
 
 const DESCRIPTION_PLACEHOLDERS: Record<FeedbackForm['type'], string> = {
   bug: '请描述遇到的问题、触发步骤和预期结果，方便我们快速复现…',
@@ -82,21 +96,6 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
-}
-
-function formatModifiedAt(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '未知时间';
-  const parsed = Date.parse(trimmed);
-  if (Number.isNaN(parsed)) return trimmed;
-  return new Date(parsed).toLocaleString('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  });
 }
 
 function extractClipboardFiles(data: DataTransfer | null): File[] {
@@ -119,34 +118,6 @@ function hasFileTransfer(data: DataTransfer | null): boolean {
   return Array.from(data.types).includes('Files');
 }
 
-async function copyText(text: string, container: HTMLElement | null): Promise<boolean> {
-  if (navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to execCommand inside dialog top-layer
-    }
-  }
-  const host = container ?? document.body;
-  const textarea = document.createElement('textarea');
-  textarea.value = text;
-  textarea.setAttribute('readonly', 'true');
-  textarea.style.position = 'fixed';
-  textarea.style.opacity = '0';
-  textarea.style.pointerEvents = 'none';
-  host.appendChild(textarea);
-  try {
-    textarea.focus();
-    textarea.select();
-    return document.execCommand('copy');
-  } catch {
-    return false;
-  } finally {
-    textarea.remove();
-  }
-}
-
 export const FeedbackDialog = ({
   info,
   context,
@@ -155,6 +126,9 @@ export const FeedbackDialog = ({
   logs,
   onClose,
   onSubmit,
+  onLoadHistory,
+  unread,
+  onRead,
 }: FeedbackDialogProps) => {
   const descriptionId = useId();
   const contactId = useId();
@@ -162,6 +136,8 @@ export const FeedbackDialog = ({
   const logPageSize = 64000;
   const logPages = Math.ceil(logs.length / logPageSize);
   const hasLogs = logs.length > 0;
+
+  const [activeTab, setActiveTab] = useState<FeedbackDialogTab>('compose');
 
   const [type, setType] = useState<FeedbackForm['type']>(() => (hasContext ? 'data' : 'bug'));
   const [description, setDescription] = useState('');
@@ -189,6 +165,15 @@ export const FeedbackDialog = ({
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
 
+  const [historyItems, setHistoryItems] = useState<FeedbackHistoryItem[]>([]);
+  const [historyTotal, setHistoryTotal] = useState(0);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyRetryPage, setHistoryRetryPage] = useState(1);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyHasLoaded, setHistoryHasLoaded] = useState(false);
+  const [historyError, setHistoryError] = useState('');
+  const [copiedHistoryId, setCopiedHistoryId] = useState<string | null>(null);
+
   const bodyAnchorRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const attachmentsRef = useRef<ImageAttachment[]>(attachments);
@@ -198,6 +183,9 @@ export const FeedbackDialog = ({
   const nextIdRef = useRef(1);
   const dragDepthRef = useRef(0);
   const copyTimerRef = useRef<number | undefined>(undefined);
+  const historyCopyTimerRef = useRef<number | undefined>(undefined);
+  const historySeqRef = useRef(0);
+  const unreadTarget = useRef<string | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -205,6 +193,7 @@ export const FeedbackDialog = ({
       mountedRef.current = false;
       pendingImages.current.length = 0;
       window.clearTimeout(copyTimerRef.current);
+      window.clearTimeout(historyCopyTimerRef.current);
       for (const item of attachmentsRef.current) {
         URL.revokeObjectURL(item.url);
       }
@@ -274,17 +263,59 @@ export const FeedbackDialog = ({
   }, []);
 
   useEffect(() => {
+    if (!unreadTarget.current || historyLoading || activeTab !== 'history') return;
+    const target = unreadTarget.current;
+    unreadTarget.current = null;
+    if (!historyError) {
+      bodyAnchorRef.current?.querySelector(`[data-reply-key="${CSS.escape(target)}"]`)
+        ?.scrollIntoView({ block: 'center' });
+    }
+  }, [activeTab, historyItems, historyLoading, historyError]);
+
+  const loadHistory = async (page: number, scrollTop = false, target?: string) => {
+    unreadTarget.current = target ?? null;
+    const seq = ++historySeqRef.current;
+    setHistoryLoading(true);
+    setHistoryError('');
+    setHistoryRetryPage(page);
+    try {
+      const result = await onLoadHistory(page);
+      if (!mountedRef.current || seq !== historySeqRef.current) return;
+      setHistoryHasLoaded(true);
+      setHistoryPage(page);
+      setHistoryTotal(result.total);
+      setHistoryItems(result.items);
+      if (scrollTop) {
+        bodyAnchorRef.current?.closest('.air-dialog__body')?.scrollTo({ top: 0 });
+      }
+    } catch (error) {
+      if (!mountedRef.current || seq !== historySeqRef.current) return;
+      const message =
+        error instanceof Error && error.message.trim()
+          ? error.message.trim()
+          : typeof error === 'string' && error.trim()
+            ? error.trim()
+            : '无法获取历史反馈，请稍后重试。';
+      setHistoryError(message);
+    } finally {
+      if (mountedRef.current && seq === historySeqRef.current) {
+        setHistoryLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
     const input = fileInputRef.current;
     if (!input) return;
     // 取消系统选图时，阻止文件输入框的 cancel 冒泡到外层 dialog。
     const stopPickerCancel = (event: Event) => event.stopPropagation();
     input.addEventListener('cancel', stopPickerCancel);
     return () => input.removeEventListener('cancel', stopPickerCancel);
-  }, []);
+  }, [activeTab, submittedId]);
 
   // Whole-dialog Ctrl+V / Cmd+V image paste
   useEffect(() => {
-    if (submittedId !== null || previewIndex !== null) return;
+    if (activeTab !== 'compose' || submittedId !== null || previewIndex !== null) return;
     const handlePaste = (event: ClipboardEvent) => {
       if (submittingRef.current) return;
       const files = extractClipboardFiles(event.clipboardData);
@@ -295,11 +326,11 @@ export const FeedbackDialog = ({
     };
     window.addEventListener('paste', handlePaste, true);
     return () => window.removeEventListener('paste', handlePaste, true);
-  }, [submittedId, previewIndex, addFiles]);
+  }, [activeTab, submittedId, previewIndex, addFiles]);
 
   // Whole-dialog drag and drop (attaches to the underlying <dialog> element)
   useEffect(() => {
-    if (submittedId !== null) return;
+    if (activeTab !== 'compose' || submittedId !== null) return;
     const dialogEl = bodyAnchorRef.current?.closest('dialog');
     if (!dialogEl) return;
 
@@ -350,7 +381,7 @@ export const FeedbackDialog = ({
       dialogEl.removeEventListener('dragleave', handleDragLeave);
       dialogEl.removeEventListener('drop', handleDrop);
     };
-  }, [submittedId, addFiles]);
+  }, [activeTab, submittedId, addFiles]);
 
   const handleClose = () => {
     if (submittingRef.current) return;
@@ -405,7 +436,24 @@ export const FeedbackDialog = ({
     try {
       const ticketId = await onSubmit(payload);
       if (!mountedRef.current) return;
+      for (const item of attachmentsRef.current) {
+        URL.revokeObjectURL(item.url);
+      }
+      attachmentsRef.current = [];
+      setAttachments([]);
+      setDescription('');
+      setContact('');
+      setIncludeSave(false);
+      setIncludeLog(false);
+      setIncludeContext(false);
+      setImageNotice('');
+      setDescriptionError('');
+      setHistoryPage(1);
+      setHistoryTotal(0);
+      setHistoryItems([]);
+      setHistoryHasLoaded(false);
       setSubmittedId(ticketId);
+      setCopyState('idle');
       setPreviewIndex(null);
     } catch (error) {
       if (!mountedRef.current) return;
@@ -445,12 +493,64 @@ export const FeedbackDialog = ({
     }
   };
 
+  const handleCopyHistoryTicket = async (ticketId: string) => {
+    const dialogEl = bodyAnchorRef.current?.closest('dialog') ?? null;
+    const ok = await copyText(ticketId, dialogEl);
+    if (!mountedRef.current || !ok) return;
+    setCopiedHistoryId(ticketId);
+    window.clearTimeout(historyCopyTimerRef.current);
+    historyCopyTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) setCopiedHistoryId(null);
+    }, 2000);
+  };
+
+  const showUnread = () => {
+    const first = unread.entries().next().value;
+    void loadHistory(first?.[1] ?? historyPage, true, first?.[0]);
+  };
+
+  const handleTabChange = (next: FeedbackDialogTab) => {
+    if (submittingRef.current || next === activeTab) return;
+    if (next === 'history') {
+      if (submittedId) void loadHistory(1, true);
+      else showUnread();
+      setSubmittedId(null);
+      setCopyState('idle');
+    } else {
+      historySeqRef.current++;
+    }
+    setActiveTab(next);
+    bodyAnchorRef.current?.closest('.air-dialog__body')?.scrollTo({ top: 0 });
+  };
+
+  const handleComposeAnother = () => {
+    setSubmittedId(null);
+    setCopyState('idle');
+    setActiveTab('compose');
+  };
+
   const typeOptions = useMemo(
     () => FEEDBACK_TYPES.map((item) => ({ ...item, disabled: submitting })),
     [submitting],
   );
 
-  const isSubmitted = submittedId !== null;
+  const tabOptions = useMemo(
+    () => [
+      { value: 'compose' as const, label: '提交反馈', disabled: submitting },
+      {
+        value: 'history' as const,
+        label: <span className="feedback-history-label">我的反馈<FeedbackBadge count={unread.size} /></span>,
+        disabled: submitting,
+      },
+    ],
+    [submitting, unread.size],
+  );
+
+  const isHistory = activeTab === 'history';
+  const isSubmitted = !isHistory && submittedId !== null;
+  const historyTotalPages = feedbackHistoryPageCount(historyTotal);
+  const showHistoryPagination = historyTotal > FEEDBACK_HISTORY_PAGE_SIZE || historyPage > 1;
+  const hasDraftContent = Boolean(description || contact || attachments.length);
   const descriptionLength = description.length;
   const descriptionCounterClass =
     descriptionLength >= MAX_DESCRIPTION_LENGTH
@@ -459,13 +559,66 @@ export const FeedbackDialog = ({
         ? 'feedback-meta-hint feedback-meta-hint--warn'
         : 'feedback-meta-hint';
 
-  const footer = isSubmitted ? (
+  const dialogHeader = (
+    <div className="feedback-dialog-header">
+      <h3 className="air-dialog__title">{isSubmitted ? '反馈已提交' : '意见反馈'}</h3>
+      <SegmentedControl
+        size="sm"
+        value={activeTab}
+        options={tabOptions}
+        ariaLabel="反馈视图切换"
+        className="feedback-tab-control"
+        onChange={handleTabChange}
+      />
+    </div>
+  );
+
+  const footer = isHistory ? (
+    <div className="feedback-footer-row">
+      {showHistoryPagination ? (
+        <div className="feedback-pagination" aria-label="我的反馈分页">
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={historyLoading || historyPage <= 1}
+            onClick={() => void loadHistory(historyPage - 1, true)}
+          >
+            上一页
+          </Button>
+          <span className="feedback-pagination-info">
+            第 {historyPage} / {historyTotalPages} 页
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={historyLoading || historyPage >= historyTotalPages}
+            onClick={() => void loadHistory(historyPage + 1, true)}
+          >
+            下一页
+          </Button>
+        </div>
+      ) : (
+        <span className="feedback-retention">
+          <ShieldCheck size={13} aria-hidden="true" />
+          清除应用数据后，将无法查看原有反馈
+        </span>
+      )}
+      <div className="feedback-footer-actions" data-air-density="default">
+        <Button variant="secondary" onClick={handleClose}>
+          关闭
+        </Button>
+      </div>
+    </div>
+  ) : isSubmitted ? (
     <div className="feedback-footer-row">
       <span className="feedback-retention">
         <ShieldCheck size={13} aria-hidden="true" />
         附件仅用于排查，30 天后自动删除
       </span>
       <div className="feedback-footer-actions" data-air-density="default">
+        <Button variant="secondary" onClick={() => handleTabChange('history')}>
+          查看我的反馈
+        </Button>
         <Button variant="primary" onClick={handleClose}>
           完成
         </Button>
@@ -506,22 +659,39 @@ export const FeedbackDialog = ({
         open
         onClose={handleClose}
         dismissible={!submitting}
-        closeOnBackdrop={!submitting && !processingImages && (isSubmitted || (!description && !contact && !attachments.length))}
+        closeOnBackdrop={!submitting && !processingImages && (isSubmitted || !hasDraftContent)}
         keepMounted={false}
-        title={isSubmitted ? '反馈已提交' : '意见反馈'}
-        ariaLabel={isSubmitted ? '反馈已提交' : '意见反馈'}
-        initialFocus="[data-feedback-description]"
+        header={dialogHeader}
+        ariaLabel={isHistory ? '我的反馈' : isSubmitted ? '反馈已提交' : '意见反馈'}
+        initialFocus={isHistory ? undefined : '[data-feedback-description]'}
         className="feedback-dialog"
         footer={footer}
       >
         <div ref={bodyAnchorRef}>
-          {isSubmitted ? (
+          {isHistory ? (
+            <FeedbackHistoryPanel
+              items={historyItems}
+              unread={unread}
+              onRead={onRead}
+              onShowUnread={showUnread}
+              page={historyPage}
+              loading={historyLoading}
+              hasLoaded={historyHasLoaded}
+              error={historyError}
+              copiedTicketId={copiedHistoryId}
+              onRefresh={() => void loadHistory(historyPage)}
+              onRetry={() => void loadHistory(historyRetryPage)}
+              onCopyTicket={(ticketId) => void handleCopyHistoryTicket(ticketId)}
+              onGoCompose={() => handleTabChange('compose')}
+              onGoFirstPage={() => void loadHistory(1, true)}
+            />
+          ) : isSubmitted ? (
             <div className="feedback-success" role="status">
               <div className="feedback-success-icon" aria-hidden="true">
                 <CheckCircle2 size={24} />
               </div>
               <h4>感谢你的反馈</h4>
-              <p>如需补充情况，联系开发者时请提供下方编号。</p>
+              <p>可在「我的反馈」查看处理进度和开发者回复。</p>
               <div className="feedback-ticket-card">
                 <div className="feedback-ticket-meta">
                   <span>反馈编号</span>
@@ -541,6 +711,9 @@ export const FeedbackDialog = ({
                   未能写入剪贴板，请直接选中编号复制
                 </span>
               )}
+              <Button size="sm" variant="ghost" onClick={handleComposeAnother}>
+                继续提交新反馈
+              </Button>
             </div>
           ) : (
             <div className="feedback-form">
@@ -823,7 +996,7 @@ export const FeedbackDialog = ({
                       <div className="feedback-diag-sub">
                         <div className="feedback-save-meta">
                           {save.slot.startsWith('SAVEDATA') ? '槽位 ' + save.slot : save.slot} · {formatBytes(save.size)} · 修改于{' '}
-                          {formatModifiedAt(save.modifiedAt)}
+                          {formatFeedbackTime(save.modifiedAt)}
                         </div>
                         <div className="feedback-save-warning">
                           <Info size={13} aria-hidden="true" />
@@ -881,11 +1054,18 @@ export const FeedbackDialog = ({
                   </div>
                 </div>
               </div>
+
+              <div className="feedback-identity-note">
+                <ShieldCheck size={14} aria-hidden="true" />
+                <span>
+                  提交时会附带本机生成的匿名设备 ID，用于关联反馈和查看回复，无需注册账号。
+                </span>
+              </div>
             </div>
           )}
         </div>
 
-        {draggingFiles && !isSubmitted && !submitting && (
+        {draggingFiles && !isHistory && !isSubmitted && !submitting && (
           <div className="feedback-drag-overlay" aria-hidden="true">
             <Upload size={26} />
             <strong>松开即可添加截图</strong>

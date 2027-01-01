@@ -15,6 +15,8 @@ import type {
   ProfileChoice,
   RollbackResultPayload,
   SaveChangedEvent,
+  ScrollAction,
+  ScrollTrial,
   ScrollInspectPayload,
   ScrollPlanRequest,
   ScrollPlanResponse,
@@ -153,6 +155,14 @@ export async function inspectScrollPlanner(
     throw new Error('绘卷洗词条规划需要桌面端运行环境。');
   }
   return tracePlanner('打开绘卷观星', invoke<ScrollInspectPayload>('inspect_scroll_planner', { item }));
+}
+
+export async function previewScrollRound(
+  item: InventoryItem,
+  actions: ScrollAction[],
+  protectedSlots: number[],
+) {
+  return invoke<ScrollTrial>('preview_scroll_round_cmd', { item, actions, protectedSlots });
 }
 
 export async function planScrollRoute(

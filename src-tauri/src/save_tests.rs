@@ -1113,3 +1113,56 @@ fn build_scroll_slots_keep_stamina_and_special_effects() {
         assert!(!available_build_scroll_slot(&protected));
     }
 }
+
+#[test]
+fn warehouse_seventh_affix_uses_the_planners_post_unlock_round() {
+    use nioh3_core::fixtures::{build_synthetic_encrypted_save, synthetic_catalog};
+    use nioh3_core::scroll_sim::{PAINTED_FLAG_BIT, UNFINISHED_MASTERPIECE_EID};
+
+    let rules = ScrollRules::load_embedded_default().unwrap();
+    let catalog = GameCatalog::load_embedded_default().unwrap();
+    let mut snap = parse_user_save(&build_synthetic_encrypted_save(), "test", &synthetic_catalog()).unwrap();
+    let mut scroll = snap.items.iter().find(|it| it.scroll_unlocked == Some(false)).unwrap().clone();
+    scroll.scroll_seed = Some(957_651_848 | (3 << 28));
+    scroll.scroll_revision = Some(2);
+    scroll.scroll_pity = Some(0);
+    scroll.scroll_remaining_attempts = Some(0);
+    scroll.scroll_raw_flags = Some(0);
+    let effect = scroll.effects[1].clone();
+    // Replace the synthetic scroll's existing Grace before adding a masterpiece.
+    scroll.effects[2] = nioh3_core::parser::ItemEffect { slot: 2, ..effect.clone() };
+    for slot in 3..6 {
+        scroll.effects.push(nioh3_core::parser::ItemEffect { slot, ..effect.clone() });
+    }
+    scroll.affix_slot_count = 6;
+    let mut masterpiece = scroll.clone();
+    masterpiece.effects[5].effect_id = UNFINISHED_MASTERPIECE_EID as u16;
+    masterpiece.effects[5].prefix = 1;
+    masterpiece.effects[5].roll_percent = 0;
+    let mut painted = masterpiece.clone();
+    painted.scroll_raw_flags = Some(PAINTED_FLAG_BIT);
+    painted.scroll_painted = Some(true);
+    let mut five = masterpiece.clone();
+    five.effects.remove(4);
+    five.effects[4].slot = 4;
+    five.affix_slot_count = 5;
+    five.scroll_clear_count = Some(0);
+    let mut seven = scroll.clone();
+    seven.effects.push(nioh3_core::parser::ItemEffect { slot: 6, ..effect });
+    seven.affix_slot_count = 7;
+    seven.rarity = 5;
+    let mut ethereal = scroll.clone();
+    ethereal.rarity = 5;
+    snap.items = vec![scroll, masterpiece, painted, five, seven, ethereal];
+    add_scroll_previews(&mut snap, &rules, &catalog);
+    let rounds: Vec<_> = snap.items.iter().map(|it| it.scroll_seventh_affix_round).collect();
+    assert_eq!(rounds, [None, Some(3), None, Some(3), None, Some(1)]);
+    assert_eq!(snap.items[3].affix_slot_count, 5);
+    assert_eq!(snap.items[3].effects.len(), 5);
+    assert_eq!(snap.items[3].effects[4].effect_id, UNFINISHED_MASTERPIECE_EID as u16);
+    snap.items[3].scroll_unlocked = Some(true);
+    add_scroll_previews(&mut snap, &rules, &catalog);
+    assert_eq!(snap.items[3].scroll_seventh_affix_round, None);
+    assert!(snap.items[1].effects[5].finishing_grace_name.is_some());
+    assert_eq!(snap.items[1].effects.len(), 6);
+}

@@ -19,7 +19,8 @@ import {
 import { SetBonusTiers } from './SetBonusTiers';
 import { effectDisplayName } from '../storage/setNames';
 import {
-  ARMOR_PARTS, defaultWarehouseFilters, templateFilters, visibleStarCount, warehouseMatcher,
+  ARMOR_PARTS, defaultWarehouseFilters, scrollSevenLabel, scrollSevenStatus,
+  templateFilters, visibleStarCount, warehouseMatcher, wornOnlyLabel,
   type LockFilterMode, type ScrollUnlockFilterMode, type StarFilterMode, type WarehouseFilters, type WarehouseTemplate,
 } from './warehouseFilters';
 import { ItemEffectLink } from './EffectInfo';
@@ -33,6 +34,7 @@ import {
 import { ItemSummary, talismanLinks } from './ItemSummary';
 import { soulReferenceNote } from '../storage/soulCores';
 import { CompareDialog } from './CompareDialog';
+import { ScrollId } from './ScrollId';
 import { ScrollPlannerDialog } from './ScrollPlannerDialog';
 import { SoulCorePlannerDialog } from './SoulCorePlannerDialog';
 import { EquipmentPlannerDialog } from './EquipmentPlannerDialog';
@@ -58,6 +60,7 @@ import type {
 const BACKPACK_CAPACITY_LIMIT = 2000;
 const STOREHOUSE_CAPACITY_LIMIT = 4000;
 const WAREHOUSE_PAGE_SIZE = 60;
+const wornOnlyHint = '查看武士或忍者当前穿戴的装备，不含仅在战斗准备中使用的装备。';
 
 interface WarehouseViewProps {
   writable: boolean;
@@ -103,6 +106,19 @@ function stableKey(it: Pick<InventoryItem, 'location' | 'slot_index' | 'uid'>): 
 
 function isScrollUnrevealed(it: InventoryItem): boolean {
   return it.kind === 'scroll' && it.scroll_unlocked === false;
+}
+
+function seventhAffixHint(item: InventoryItem) {
+  const rounds = item.scroll_seventh_affix_round;
+  if (!rounds) return '';
+  const locked = isScrollUnrevealed(item);
+  const need = rounds + Number(locked);
+  const missing = need - (item.scroll_remaining_attempts ?? need);
+  const refill = missing > 0 ? `还需补充 ${missing} 次挑战机会。` : '';
+  const start = locked && item.affix_slot_count === 5
+    ? '预计首通后增至 6 条，'
+    : locked ? '需先解锁，预计' : '预计';
+  return `${start}重洗第 ${rounds} 轮添画至 7 条。${refill}`;
 }
 
 function isTransferableEquipment(it: InventoryItem): boolean {
@@ -157,11 +173,15 @@ export const WarehouseView = memo(function WarehouseView({
   const [currentFilters, setCurrentFilters] = useState(defaultWarehouseFilters);
   const {
     search, categoryFilter, weaponMark, styleFilter, minRarity, minPlus,
-    starFilter, lockFilter, scrollUnlockFilter, locationTab,
+    starFilter, lockFilter, wornOnly, scrollUnlockFilter, scrollSevenFilter, locationTab,
   } = currentFilters;
   const enhancedArtMode = currentFilters.enhancedArtMode ?? 'any';
   const enhancedArts = currentFilters.enhancedArts ?? [];
   const showLocationTabs = scope === 'equipment' || scope === 'soul_cores';
+  const canPredictScroll = scope === 'scrolls' && canPlan('scroll');
+  const sevenHint = canPredictScroll
+    ? '包含已有和预计可达 7 词条的绘卷。'
+    : '当前无法观星，仅能确认已有 7 词条的绘卷。';
   const [compactFiltersOpen, setCompactFiltersOpen] = useState(false);
   const { sortBy, options: sortOptions, hint: sortHint } = inventorySortConfig(scope === 'equipment', currentFilters.sortBy);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -367,7 +387,8 @@ export const WarehouseView = memo(function WarehouseView({
     currentFilters.search.selectedEffects.length ||
     categoryFilter !== 'all' || styleFilter !== 'all' || weaponMark !== 'all' ||
     enhancedArtMode !== 'any' || enhancedArts.length > 0 ||
-    minRarity > 0 || minPlus > 0 || starFilter !== 'any' || lockFilter !== 'all' || scrollUnlockFilter !== 'all',
+    minRarity > 0 || minPlus > 0 || starFilter !== 'any' || lockFilter !== 'all' || wornOnly ||
+    scrollUnlockFilter !== 'all' || scrollSevenFilter === 'both',
   );
   const hasActiveFilters = selectedTemplateId || hasCriteria || sortBy !== 'rarity' ||
     search.effectStarOnly !== defaultItemSearch.effectStarOnly ||
@@ -395,7 +416,9 @@ export const WarehouseView = memo(function WarehouseView({
     deferredFilters.minPlus,
     deferredFilters.starFilter,
     deferredFilters.lockFilter,
+    deferredFilters.wornOnly,
     deferredFilters.scrollUnlockFilter,
+    deferredFilters.scrollSevenFilter,
     deferredFilters.sortBy,
     getItemStyle,
     isScrollEffectsVisible,
@@ -513,6 +536,12 @@ export const WarehouseView = memo(function WarehouseView({
     }
     return filtered[0] ?? null;
   }, [filtered, selectedKey]);
+
+  // 按当前槽数显示已有七条。隐藏词条的绘卷仅在主动筛选时展示预测。
+  const showSevenPrediction = (item: InventoryItem) =>
+    deferredFilters.scrollSevenFilter === 'both' || isScrollEffectsVisible(item);
+
+  const selectedSeven = selectedItem && scrollSevenStatus(selectedItem);
 
   const sameNameCount = useMemo(() => {
     if (!selectedItem) return 0;
@@ -714,6 +743,30 @@ export const WarehouseView = memo(function WarehouseView({
               setSearch={(search) => updateFilters({ search })}
               scope={scope}
               options={searchOptions}
+              nameSearchAction={scope === 'equipment' ? (
+                <span title={wornOnlyHint}>
+                  <Checkbox
+                    size="sm"
+                    label={wornOnlyLabel}
+                    aria-description={wornOnlyHint}
+                    checked={wornOnly}
+                    onChange={checked => updateFilters({ wornOnly: checked, locationTab: checked ? 'backpack' : locationTab })}
+                  />
+                </span>
+              ) : scope === 'scrolls' && (
+                <>
+                  <span title={sevenHint}>
+                    <Checkbox
+                      size="sm"
+                      label={scrollSevenLabel}
+                      aria-description={sevenHint}
+                      checked={scrollSevenFilter === 'both'}
+                      onChange={checked => updateFilters({ scrollSevenFilter: checked ? 'both' : 'all' })}
+                    />
+                  </span>
+                  {!canPredictScroll && <span className="combobox-logic-hint">{sevenHint}</span>}
+                </>
+              )}
             />
 
             <div className="filter-grid-2">
@@ -1038,6 +1091,7 @@ export const WarehouseView = memo(function WarehouseView({
                     const isStaged = stagedUidSet.has(it.uid);
                     const unrevealedScroll = isScrollUnrevealed(it);
                     const scrollVisible = isScrollEffectsVisible(it);
+                    const seven = scrollSevenStatus(it);
 
                     return (
                       <div
@@ -1048,7 +1102,7 @@ export const WarehouseView = memo(function WarehouseView({
                         className={`item-row r-${Math.min(5, it.rarity)}`}
                         onClick={() => setSelectedKey(key)}
                       >
-                        <div className={scope !== 'scrolls' ? 'item-row-with-check' : undefined}>
+                        <div className={scope === 'scrolls' ? 'scroll-item-row' : 'item-row-with-check'}>
                           {scope !== 'scrolls' && (
                             <div className="row-check-wrap" onClick={(e) => e.stopPropagation()}>
                               <Checkbox
@@ -1126,15 +1180,19 @@ export const WarehouseView = memo(function WarehouseView({
                                     {armorToughnessLabel(it)}
                                   </Badge>
                                 )}
-                                {unrevealedScroll && (
-                                  <Badge tone="neutral">
-                                    未解锁
-                                  </Badge>
-                                )}
-                                {it.scroll_remaining_attempts != null && (
-                                  <Badge tone={it.scroll_remaining_attempts === 0 ? 'warning' : 'neutral'}>
-                                    余 {it.scroll_remaining_attempts} 次
-                                  </Badge>
+                                {scope === 'scrolls' && (
+                                  <span className="scroll-row-status">
+                                    {seven === 'owned' && <Badge tone="gold">已有 7 条</Badge>}
+                                    {seven === 'potential' && showSevenPrediction(it) && (
+                                      <Badge tone="accent" title={seventhAffixHint(it)}>可达 7 条</Badge>
+                                    )}
+                                    {unrevealedScroll && <Badge tone="neutral">未解锁</Badge>}
+                                    {it.scroll_remaining_attempts != null && (
+                                      <Badge tone={it.scroll_remaining_attempts === 0 ? 'warning' : 'neutral'}>
+                                        余 {it.scroll_remaining_attempts} 次
+                                      </Badge>
+                                    )}
+                                  </span>
                                 )}
                               </div>
 
@@ -1231,6 +1289,9 @@ export const WarehouseView = memo(function WarehouseView({
                     );
                   })()}
                 </div>
+                {selectedItem.kind === 'scroll' && selectedItem.scroll_seed != null && (
+                  <ScrollId key={selectedItem.scroll_seed} id={selectedItem.scroll_seed} />
+                )}
                 <div className="inspector-meta-row">
                   <span>
                     {selectedItem.rarity_name} · {selectedItem.category} · Lv.{selectedItem.level}
@@ -1253,6 +1314,18 @@ export const WarehouseView = memo(function WarehouseView({
                     </Badge>
                   )}
                 </div>
+
+                {selectedSeven === 'owned' && isScrollUnrevealed(selectedItem) && (
+                  <div className="combobox-logic-hint">已有 7 条，通关解锁后即可装备。</div>
+                )}
+                {isScrollUnrevealed(selectedItem) && selectedSeven !== 'owned' && !showSevenPrediction(selectedItem) && canPlan('scroll') && (
+                  <div className="combobox-logic-hint">未解锁绘卷默认隐藏预测，可勾选「{scrollSevenLabel}」查看。</div>
+                )}
+                {selectedSeven === 'potential' && showSevenPrediction(selectedItem) && (
+                  <div className="combobox-logic-hint">
+                    {seventhAffixHint(selectedItem)}
+                  </div>
+                )}
 
                 <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginTop: 10 }}>
                   {selectedItem.location !== 'scrolls' && (

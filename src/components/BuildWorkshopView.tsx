@@ -90,6 +90,13 @@ import type {
 
 type EditorTab = 'samurai' | 'ninja' | 'soul_cores' | 'shortcuts' | 'attributes';
 
+const focusMaterialPanel = (panel: HTMLDetailsElement | null) => {
+  if (!panel) return;
+  panel.open = true;
+  panel.scrollIntoView({ block: 'start' });
+  panel.querySelector('summary')?.focus({ preventScroll: true });
+};
+
 interface BuildWorkshopViewProps {
   saveScope?: string;
   sessionLibrary?: BuildLibrary | null;
@@ -178,6 +185,7 @@ export function BuildWorkshopView({
   };
   const [materials, setMaterials] = useState(() => saveScope ? loadMaterials(saveScope) : []);
   const materialPanel = useRef<HTMLDetailsElement>(null);
+  const materialJump = useRef<string | null>(null);
   const [removal, setRemoval] = useState<{ kind: 'draft' | 'materials'; id: string; name: string } | null>(null);
   const [materialError,setMaterialError] = useState('');
   const [planning, setPlanning] = useState<Material>();
@@ -194,7 +202,10 @@ export function BuildWorkshopView({
   }, [activePlan, materials, allTargets]);
   const outstanding = resolved.filter(r => r.tasks.length);
   useLayoutEffect(() => {
-    if (materialPanel.current && (outstanding.length || !materials || materialError)) {
+    if (materialJump.current === activeDraftId) {
+      materialJump.current = null;
+      focusMaterialPanel(materialPanel.current);
+    } else if (materialPanel.current && (outstanding.length || !materials || materialError)) {
       materialPanel.current.open = true;
     }
   }, [activeDraftId, mode, outstanding.length, materials, materialError]);
@@ -250,6 +261,16 @@ export function BuildWorkshopView({
     setSolverUpdated(false);
     setLibrary(next);
     onSessionLibraryChange?.(next);
+  };
+
+  const selectDraft = (id: string, showMaterials = false) => {
+    if (id === activeDraftId) {
+      if (showMaterials) focusMaterialPanel(materialPanel.current);
+      return;
+    }
+    // 切换方案后清单会重新挂载，等新方案渲染完成再定位。
+    materialJump.current = showMaterials ? id : null;
+    updateSession({ plans, activeId: id });
   };
 
   // Failed edits stay in memory, while the last saved version remains protected on disk.
@@ -1011,16 +1032,7 @@ export function BuildWorkshopView({
             </span>
             {saveFailed && <Button size="sm" onClick={() => persistSaved(library, true)}>重试保存</Button>}
             {saveScope && outstanding.length > 0 && (
-              <Button
-                size="sm"
-                onClick={() => {
-                  const panel = materialPanel.current;
-                  if (!panel) return;
-                  panel.open = true;
-                  panel.scrollIntoView({ block: 'start' });
-                  panel.querySelector('summary')?.focus({ preventScroll: true });
-                }}
-              >
+              <Button size="sm" onClick={() => focusMaterialPanel(materialPanel.current)}>
                 查看加工清单 · {outstanding.length} 件待处理
               </Button>
             )}
@@ -1118,12 +1130,14 @@ export function BuildWorkshopView({
 
           {mode === 'draft' && (
             <>
-              <div className="section-head" style={{ marginBottom: '0.5rem' }}>
-                <span>
-                  <Swords size={13} style={{ verticalAlign: -2, marginRight: 5 }} />
-                  我的配装方案 ({plans.length})
-                </span>
-              </div>
+              {nativeSets.length === 0 && (
+                <div className="section-head" style={{ marginBottom: '0.5rem' }}>
+                  <span>
+                    <Swords size={13} style={{ verticalAlign: -2, marginRight: 5 }} />
+                    本地方案 ({plans.length})
+                  </span>
+                </div>
+              )}
               <div className="workshop-sidebar-actions">
                 <Button size="sm" title="新建空白配装方案" onClick={handleNewEmptyDraft}>
                   <Plus size={12} /> 新建方案
@@ -1157,10 +1171,7 @@ export function BuildWorkshopView({
                       className="tpl-card"
                       data-enabled={isSel ? 'true' : undefined}
                       style={{ cursor: 'pointer' }}
-                      onClick={() => {
-                        if (d.id !== activeDraftId) updateSession({ plans, activeId: d.id });
-                        setMode('draft');
-                      }}
+                      onClick={() => selectDraft(d.id)}
                     >
                       <div className="tpl-card-head">
                         <strong className="draft-name" title={d.name} style={{ color: isSel ? 'var(--accent)' : 'var(--text-strong)' }}>
@@ -1191,9 +1202,25 @@ export function BuildWorkshopView({
                         </div>
                       </div>
                       <div className="tpl-card-meta">
-                        {pending > 0 && <Badge tone="warning">待核对 {pending}</Badge>}
                         装备 {eqCount} · 魂核 {scCount} · Lv.{isSel ? charLevel : computeCharacterLevel(d.attributes)}
                       </div>
+                      {pending > 0 && (saveScope ? (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          className="plan-card-materials"
+                          aria-label={`${d.name || '未命名方案'}，${pending} 件待处理，查看清单`}
+                          onClick={event => {
+                            event.stopPropagation();
+                            selectDraft(d.id, true);
+                          }}
+                        >
+                          <Badge tone="warning">{pending} 件待处理</Badge>
+                          <span>查看清单<ChevronRight size={12} aria-hidden="true" /></span>
+                        </Button>
+                      ) : (
+                        <div className="tpl-card-meta">读取存档后可核对加工目标</div>
+                      ))}
                     </div>
                   );
                 })}

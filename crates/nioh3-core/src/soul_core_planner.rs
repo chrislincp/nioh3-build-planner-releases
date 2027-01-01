@@ -1323,6 +1323,8 @@ mod tests {
             scroll_pity: None,
             scroll_painted: None,
             scroll_raw_flags: None,
+            scroll_residuals: vec![],
+            scroll_seventh_affix_round: None,
             item_seed: 0x1234_5678,
             reroll_count: 0,
             item_raw_flags: 0,

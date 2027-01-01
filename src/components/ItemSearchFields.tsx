@@ -1,5 +1,5 @@
 import { Checkbox, SearchInput, SegmentedControl } from '@chrislincp/air-ui';
-import { useMemo } from 'react';
+import { useId, useMemo, type ReactNode } from 'react';
 import type { SoulCoreSlotKey } from '../storage/builds';
 import { soulTalismanLabels } from '../storage/soulCores';
 import type { CodexPayload, InventoryItem, TemplateScope } from '../types';
@@ -48,7 +48,9 @@ export function itemMatcher(search: ItemSearch) {
         item.crucible_martial_art_name ?? '',
       ].filter(Boolean).join(' ');
       const label = `${item.name} ${item.category} 0x${item.item_id.toString(16)} ${extraName}`.toLowerCase();
-      if (!names.every((word) => label.includes(word))) return false;
+      if (!names.every(word => item.kind === 'scroll' && /^\d+$/.test(word)
+        ? word === item.scroll_seed?.toString()
+        : label.includes(word))) return false;
     }
     if (item.kind !== 'soul_core' && selectedGraces.length) {
       const itemGraces = visibleGraceNames(item, visible);
@@ -148,17 +150,39 @@ interface ItemSearchFieldsProps {
   setSearch: (next: ItemSearch) => void;
   options: ReturnType<typeof useItemSearchOptions>;
   scope: TemplateScope;
+  nameSearchAction?: ReactNode;
 }
 
 export function ItemSearchFields({
-  search, setSearch, options, scope,
+  search, setSearch, options, scope, nameSearchAction,
 }: ItemSearchFieldsProps) {
   const { selectedGraces, selectedEffects, effectStarOnly, nameSearch } = search;
   const { graceOptions, effectOptions } = options;
   const update = (patch: Partial<ItemSearch>) => setSearch({ ...search, ...patch });
+  const nameId = useId();
+  const nameLabel = scope === 'scrolls' ? '名称或绘卷 ID' : '名称搜索';
+  const nameInput = (
+    <SearchInput
+      id={nameId}
+      size="sm"
+      placeholder={scope === 'soul_cores' ? '搜魂核名或符名…' : scope === 'scrolls' ? '输入绘卷名或完整 ID…' : '搜装备名…'}
+      value={nameSearch}
+      onChange={e => update({ nameSearch: e.target.value })}
+    />
+  );
 
   return (
     <>
+      {nameSearchAction && (
+        <div className="air-field item-name-search">
+          <div className="combobox-label-row item-search-header">
+            <label className="air-field__label" htmlFor={nameId}>{nameLabel}</label>
+            {nameSearchAction}
+          </div>
+          {nameInput}
+        </div>
+      )}
+
       {scope !== 'soul_cores' && (
         <MultiSelectCombobox
           label="恩宠 / 套装"
@@ -205,17 +229,12 @@ export function ItemSearchFields({
         {selectedEffects.length === 0 && <span className="star-filter-row-hint">选词条后生效</span>}
       </div>
 
-      <label className="air-field item-name-search">
-        <span className="air-field__label">名称搜索</span>
-        <SearchInput
-          size="sm"
-          placeholder={
-            scope === 'soul_cores' ? '搜魂核名或符名…' : scope === 'scrolls' ? '搜绘卷名…' : '搜装备名…'
-          }
-          value={nameSearch}
-          onChange={e => update({ nameSearch: e.target.value })}
-        />
-      </label>
+      {!nameSearchAction && (
+        <label className="air-field item-name-search">
+          <span className="air-field__label">{nameLabel}</span>
+          {nameInput}
+        </label>
+      )}
     </>
   );
 }

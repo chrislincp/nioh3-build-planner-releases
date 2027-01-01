@@ -24,6 +24,8 @@ import { SaveSessionDialog, SaveTarget, saveKind, type SessionAction } from './c
 import { lastSavePath, startupPaths, rememberSave, saveCandidates, savePathKey, levelLabel, templatesKey, readTemplates, importableTemplates } from './storage/saveSessions';
 import { StagedPreview } from './components/StagedPreview';
 import { CompatibilityBadge } from './components/CompatibilityBadge';
+import { FeedbackBadge } from './components/FeedbackBadge';
+import { useFeedbackReplies } from './useFeedbackReplies';
 import { pages, prepareFeedback, sendFeedback, type FeedbackDraft } from './feedback';
 import { FeedbackDialog } from './components/FeedbackDialog';
 import { FeedbackEntry } from './components/PlannerFeedback';
@@ -179,6 +181,7 @@ export default function App() {
 
   // Local staged edits (zero disk writes until user clicks 「写入存档」!)
   const [cleanupOpen, setCleanupOpen] = useState<boolean | 'next'>(false);
+  const feedbackReplies = useFeedbackReplies(startupReady);
   const [feedback, setFeedback] = useState<FeedbackDraft>();
   const [preparing, setPreparing] = useState(false);
   const [panic, setPanic] = useState(false);
@@ -974,7 +977,8 @@ export default function App() {
             ]}
           />
           <Button size="sm" variant="ghost" disabled={loading || preparing} onClick={() => void openFeedback(pages[page])}>
-            <MessageSquare size={14} />意见反馈
+            <MessageSquare size={14} />
+            <span className="feedback-entry-label">意见反馈<FeedbackBadge count={feedbackReplies.unread.size} /></span>
           </Button>
           <DesktopUpdates
             busy={!!feedback || preparing || !startupReady || loading || !!sessionAction || commandOpen || commitDialogOpen || !!rollbackTarget}
@@ -1473,7 +1477,14 @@ export default function App() {
             modifiedAt: new Date(Number(feedbackSave.modifiedNs) / 1e6).toISOString(),
           } : undefined}
           onClose={() => setFeedback(undefined)}
-          onSubmit={form => sendFeedback(feedback, form)}
+          onSubmit={async form => {
+            const id = await sendFeedback(feedback, form);
+            feedbackReplies.onSubmitted();
+            return id;
+          }}
+          onLoadHistory={feedbackReplies.loadPage}
+          unread={feedbackReplies.unread}
+          onRead={feedbackReplies.markRead}
         />
       )}
       {panic && startupReady && !loading && !notice && !sessionAction && (
@@ -1526,7 +1537,7 @@ export default function App() {
 
         {(nativeEdits.length > 0 || stagedDeleteNativeSetDetails.length > 0) && (
           <div className="warning-box">
-            写入后战斗准备 {nativeCount}/{NATIVE_SET_LIMIT} 套。原生战斗准备写入尚待 Windows 实机验证，建议先使用存档副本测试。
+            写入后战斗准备 {nativeCount}/{NATIVE_SET_LIMIT} 套。请确认变更内容。
           </div>
         )}
         {commitDialogOpen && snap && (

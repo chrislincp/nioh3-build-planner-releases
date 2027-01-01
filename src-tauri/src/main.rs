@@ -29,11 +29,12 @@ use nioh3_core::patch::{
     apply_staged_patches, AppliedLockChange, AppliedTransferChange, LockPatchOp, StagedTransferOp,
 };
 use nioh3_core::scroll_sim::{
-    predict_round, ScrollPoolOption, ScrollRules, ScrollSimState,
+    predict_round, ScrollAction, ScrollPoolOption, ScrollRules, ScrollSimState,
 };
 use nioh3_core::scroll_solver::{
-    finishing_grace_preview, format_slots, plan_scroll_route, FormattedCandidate, FormattedSlot, ScrollPlanRequest,
-    ScrollPlanResponse,
+    finishing_grace_preview, format_candidate, format_slots, plan_scroll_route,
+    preview_scroll_round, FormattedCandidate, FormattedSlot, ScrollPlanRequest, ScrollPlanResponse,
+    ScrollTrial,
 };
 use nioh3_core::soul_core_planner::{
     inspect_soul_core, plan_soul_core_route, SoulCoreInspectPayload, SoulCorePlanRequest,
@@ -927,11 +928,12 @@ struct ScrollInspectPayload {
     pity: u8,
     seed_hex: String,
     painting_eligible: bool,
-    painting_clears_needed: Option<u8>,
+    painting_clears_needed: Option<u16>,
+    unlock_added_slot: Option<usize>,
     finishing_clears_needed: Option<u16>,
     finishing_grace_name: Option<String>,
     finishing_new_rarity: Option<u8>,
-    current_slots: Vec<FormattedSlot>,
+    start_slots: Vec<FormattedSlot>,
     next_round_preview: Vec<FormattedCandidate>,
     eligible_targets: Vec<ScrollPoolOption>,
 }
@@ -947,6 +949,17 @@ fn load_or_resolve_scroll_rules(state: &AppState) -> Result<ScrollRules, String>
 fn add_scroll_previews(snapshot: &mut SaveSnapshot, rules: &ScrollRules, catalog: &GameCatalog) {
     for item in snapshot.items.iter_mut().filter(|it| it.scroll_seed.is_some()) {
         let Ok(sim) = ScrollSimState::from_inventory_item(item) else { continue };
+        item.scroll_seventh_affix_round = if !sim.is_painted()
+            && matches!(sim.occupied_count(), 5 | 6)
+            && ScrollRules::playthrough(sim.item_id).is_ok()
+            && rules.mode_from_seed(sim.revision, sim.seed).is_ok()
+        {
+            sim.reroll_start(rules).ok()
+                .filter(|start| start.occupied_count() == 6)
+                .and_then(|start| start.forecast(rules).ok()?.painting_clears_needed)
+        } else {
+            None
+        };
         let Some(slot) = sim.unfinished_masterpiece_slot() else { continue };
         if let Some(effect) = item.effects.iter_mut().find(|e| usize::from(e.slot) == slot) {
             effect.finishing_grace_name =
@@ -980,10 +993,11 @@ fn inspect_scroll_planner(
                     .unwrap_or_default(),
                 painting_eligible: false,
                 painting_clears_needed: None,
+                unlock_added_slot: None,
                 finishing_clears_needed: None,
                 finishing_grace_name: None,
                 finishing_new_rarity: None,
-                current_slots: Vec::new(),
+                start_slots: Vec::new(),
                 next_round_preview: Vec::new(),
                 eligible_targets: Vec::new(),
             });
@@ -1003,68 +1017,25 @@ fn inspect_scroll_planner(
             seed_hex: format!("{:#010X}", sim.seed),
             painting_eligible: false,
             painting_clears_needed: None,
+            unlock_added_slot: None,
             finishing_clears_needed: None,
             finishing_grace_name: None,
             finishing_new_rarity: None,
-            current_slots: format_slots(&sim, &[], &catalog),
+            start_slots: format_slots(&sim, &[], &catalog),
             next_round_preview: Vec::new(),
             eligible_targets: Vec::new(),
         });
     }
 
-    let pred = predict_round(&rules, &sim)?;
-    let painting_clears_needed = if pred.painting.eligible {
-        Some(rules.clears_until_painting(sim.seed, sim.pity)?)
-    } else {
-        None
-    };
-    let (finishing_clears_needed, finishing_grace_name, finishing_new_rarity) =
-        if !sim.is_finished() {
-            if let Some(um_slot) = sim.unfinished_masterpiece_slot() {
-                let um_pity = sim.slots[um_slot].roll.min(100);
-                let clears = rules.clears_until_finishing(sim.seed, um_pity)?;
-                let (new_grade, grace_name) = finishing_grace_preview(&rules, &sim, &catalog)
-                    .map(|(grade, name)| (Some(grade), Some(name)))
-                    .unwrap_or_default();
-                (clears, grace_name, new_grade)
-            } else {
-                (None, None, None)
-            }
-        } else {
-            (None, None, None)
-        };
-    let next_round_preview = pred
-        .candidates
-        .iter()
-        .map(|c| {
-            let tpl = catalog.effect_templates.get(&c.prefix);
-            let name = tpl
-                .map(|t| t.name.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("词条 {:#06X}", c.prefix));
-            let formatted_value = tpl
-                .map(|t| t.format_value(c.raw_value.max(0) as u32))
-                .unwrap_or_else(|| c.raw_value.to_string());
-            FormattedCandidate {
-                slot: c.slot,
-                effect_id: c.effect_id,
-                prefix: c.prefix,
-                name,
-                raw_value: c.raw_value,
-                formatted_value,
-                roll: c.roll,
-                is_star: c.is_star,
-                is_special_pool: c.is_special_pool,
-            }
-        })
-        .collect();
-    let eligible_targets = rules.eligible_targets_for_scroll(
-        sim.item_id,
-        sim.rarity,
-        sim.level,
-        sim.has_special_pool_slot(),
-        &catalog,
-    )?;
+    let start = sim.reroll_start(&rules)?;
+    let unlock_added_slot = sim.unfinished_masterpiece_slot()
+        .filter(|_| start.occupied_count() > sim.occupied_count());
+    let pred = predict_round(&rules, &start)?;
+    let forecast = start.forecast(&rules)?;
+    let finishing_grace_name = finishing_grace_preview(&rules, &start, &catalog).map(|(_, name)| name);
+    let format = |c: &_| format_candidate(c, &catalog);
+    let next_round_preview = pred.candidates.iter().map(format).collect();
+    let eligible_targets = rules.planning_targets(&start, &forecast, &catalog)?;
 
     Ok(ScrollInspectPayload {
         game_build: rules.game_build,
@@ -1076,15 +1047,29 @@ fn inspect_scroll_planner(
         clear_count: sim.counter,
         pity: sim.pity,
         seed_hex: format!("{:#010X}", sim.seed),
-        painting_eligible: pred.painting.eligible,
-        painting_clears_needed,
-        finishing_clears_needed,
+        painting_eligible: forecast.painting_clears_needed.is_some(),
+        painting_clears_needed: forecast.painting_clears_needed,
+        unlock_added_slot,
+        finishing_clears_needed: forecast.finishing_clears_needed,
         finishing_grace_name,
-        finishing_new_rarity,
-        current_slots: format_slots(&sim, &[], &catalog),
+        finishing_new_rarity: forecast.finishing_new_rarity,
+        start_slots: format_slots(&start, &[], &catalog),
         next_round_preview,
         eligible_targets,
     })
+}
+
+#[tauri::command]
+fn preview_scroll_round_cmd(
+    item: nioh3_core::parser::InventoryItem,
+    actions: Vec<ScrollAction>,
+    protected_slots: Vec<usize>,
+    state: State<'_, AppState>,
+) -> Result<ScrollTrial, String> {
+    let rules = load_or_resolve_scroll_rules(&state)?;
+    let catalog = load_or_resolve_catalog(&state, None)?;
+    let sim = ScrollSimState::from_inventory_item(&item)?;
+    preview_scroll_round(&rules, &sim, &actions, &protected_slots, &catalog)
 }
 
 #[tauri::command]
@@ -1292,6 +1277,10 @@ fn main() {
     diagnostics::init();
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|app| {
+            feedback::initialize(app.handle());
+            Ok(())
+        })
         .manage(AppState {
             watch_enabled: Arc::new(AtomicBool::new(true)),
             ..Default::default()
@@ -1301,6 +1290,8 @@ fn main() {
             diagnostics::previous_panic,
             feedback::feedback_preview,
             feedback::submit_feedback,
+            feedback::feedback_history,
+            feedback::feedback_reply_counts,
             compatibility::refresh_compatibility,
             updates::check_desktop_update,
             updates::install_desktop_update,
@@ -1321,6 +1312,7 @@ fn main() {
             rollback_save_backup,
             inspect_scroll_planner,
             build_temper_limits,
+            preview_scroll_round_cmd,
             plan_scroll_route_cmd,
             cancel_scroll_plan,
             inspect_soul_core_planner,

@@ -23,7 +23,48 @@ try {
     loadCleanupTemplates, saveCleanupTemplates, upsertCleanupTemplate, deleteCleanupTemplate,
     normalizeCleanupRules, describeCleanupRules,
   } = await vite.ssrLoadModule('/src/storage/cleanup.ts');
-  const { templateFilters } = await vite.ssrLoadModule('/src/components/warehouseFilters.ts');
+  const { templateFilters, defaultWarehouseFilters, describeFilters, warehouseMatcher } =
+    await vite.ssrLoadModule('/src/components/warehouseFilters.ts');
+  {
+    const scroll = { kind: 'scroll', name: '百境百怪绘卷·战界', category: '绘卷', item_id: 0xd523,
+      rarity: 4, plus_value: 0, effects: [], scroll_unlocked: false };
+    const items = [0, null, 4294967295, 4294967295, 429496729].map((scroll_seed, slot_index) =>
+      ({ ...scroll, slot_index, scroll_seed, scroll_unlocked: slot_index === 3 }));
+    const find = (nameSearch, patch) => {
+      const filters = { ...defaultWarehouseFilters, ...patch, search: { ...defaultWarehouseFilters.search, nameSearch } };
+      return items.filter(warehouseMatcher(filters, () => null, it => it.scroll_unlocked)).map(it => it.slot_index);
+    };
+    assert.deepEqual(find('0'), [0]);
+    assert.deepEqual(find('429496729'), [4]);
+    assert.deepEqual(find('  战界 4294967295  '), [2, 3]);
+    assert.deepEqual(find('4294967295', { scrollUnlockFilter: 'unlocked' }), [3]);
+    assert.deepEqual(find('4294967296'), []);
+    assert.deepEqual(find('战界 0xD523'), [0, 1, 2, 3, 4]);
+  }
+  {
+    const scroll = { kind: 'scroll', affix_slot_count: 6, scroll_unlocked: true, rarity: 4, plus_value: 0, effects: [] };
+    const owned = { ...scroll, affix_slot_count: 7, scroll_painted: true, rarity: 5 };
+    const potential = { ...scroll, scroll_unlocked: false, scroll_remaining_attempts: 0, scroll_seventh_affix_round: 5 };
+    const pending = { ...scroll, scroll_unlocked: false, affix_slot_count: 5, scroll_seventh_affix_round: 4 };
+    const items = [owned, potential, pending, scroll, { ...scroll, scroll_painted: true }, { ...scroll, affix_slot_count: 5 }];
+    const match = (filters) => items.filter(warehouseMatcher(filters, () => 'shared', it => it.scroll_unlocked));
+    const filters = (scrollSevenFilter, patch) => ({ ...defaultWarehouseFilters, scrollSevenFilter, ...patch });
+    assert.equal(defaultWarehouseFilters.scrollSevenFilter, 'all');
+    assert.deepEqual(match(defaultWarehouseFilters), items);
+    assert.deepEqual(match(filters('both')), [owned, potential, pending]);
+    assert.deepEqual(match(filters('both', { scrollUnlockFilter: 'unrevealed' })), [potential, pending]);
+    assert.deepEqual(match(filters('both', { scrollUnlockFilter: 'unlocked' })), [owned]);
+    assert.deepEqual(match(filters('both', { minRarity: 5 })), [owned]);
+    for (const mode of [undefined, 'all', 'both', 'owned', 'potential', 'unlock']) {
+      const saved = JSON.parse(JSON.stringify({ filters: filters(mode) }));
+      const restored = templateFilters(saved, {});
+      const enabled = mode !== undefined && mode !== 'all';
+      assert.equal(restored.scrollSevenFilter, enabled ? 'both' : 'all');
+      assert.deepEqual(match(restored), enabled ? [owned, potential, pending] : items);
+      assert.equal(describeFilters(restored).includes('仅看7词条绘卷'), enabled);
+      assert.equal(saved.filters.scrollSevenFilter, mode);
+    }
+  }
   const templateSearch = patch => templateFilters({ filters: { search: {
     nameSearch: '', selectedEffects: ['体力', '精力'], selectedGraces: [], ...patch,
   } } }, {}).search;
@@ -50,6 +91,31 @@ try {
       : { is_star: true, raw_value: 50, roll_percent: 50, ...s }),
     ...extra,
   });
+  {
+    const equipment = [
+      item(1, [], { equipped_samurai_slot: '饰品 1', locked: true }),
+      item(2, [], { equipped_ninja_slot: '饰品 2', style_hint: 'ninja' }),
+      item(3, [], { kind: 'ranged_weapon', name: '弓', style_hint: 'shared', equipped_samurai_slot: '远程武器', equipped_ninja_slot: '远程武器' }),
+      item(4, [], { referenced_by_sets: ['方案一'] }),
+      item(5, [], { locked: true }),
+    ];
+    const ids = filters => equipment.filter(warehouseMatcher(filters, it => it.style_hint, () => true)).map(it => it.uid);
+    const worn = { ...defaultWarehouseFilters, wornOnly: true };
+    assert.deepEqual(ids(worn), [1, 2, 3]);
+    assert.deepEqual(ids({ ...worn, lockFilter: 'locked' }), [1]);
+    assert.deepEqual(ids({ ...worn, styleFilter: 'ninja' }), [2, 3]);
+    assert.deepEqual(ids({ ...worn, search: { ...worn.search, nameSearch: '勾玉' } }), [1, 2]);
+    assert.deepEqual(ids({ ...worn, categoryFilter: 'ranged_weapon' }), [3]);
+    const saved = JSON.parse(JSON.stringify({ scope: 'equipment', filters: worn }));
+    const restored = templateFilters(saved, {});
+    assert.deepEqual(ids(restored), [1, 2, 3]);
+    assert.ok(describeFilters(restored).includes('仅看穿戴中'));
+    delete saved.filters.wornOnly;
+    const legacy = templateFilters(saved, {});
+    assert.equal(legacy.wornOnly, false);
+    assert.deepEqual(ids(legacy), [1, 2, 3, 4, 5]);
+    assert.ok(!describeFilters(legacy).includes('仅看穿戴中'));
+  }
   const plan = (items, rules = {}, ctx = {}) => planCleanup(items, { ...defaultCleanupRules, ...rules }, {
     getStyle: i => i.style_hint, references: new Map(), staged: new Set(), pinned: new Set(), ...ctx,
   });

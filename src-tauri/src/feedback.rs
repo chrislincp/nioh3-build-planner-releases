@@ -11,7 +11,15 @@ use std::{
     path::Path,
     time::{Duration, UNIX_EPOCH},
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
+mod identity;
+use identity::Identity;
+
+pub fn initialize(app: &AppHandle) {
+    let root = app.path().app_local_data_dir().ok();
+    let dev = LOCAL_DEV || option_env!("NIOH3_RELEASE_REPOSITORY") == Some("nioh3-test/local-only");
+    app.manage(Identity::initialize(root.as_deref(), dev));
+}
 
 const LOCAL_DEV: bool = cfg!(debug_assertions) && tauri::is_dev();
 
@@ -121,7 +129,6 @@ pub async fn feedback_preview(
     build: Option<String>,
 ) -> Result<Preview, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        use tauri::Manager;
         let state = app.state::<AppState>();
         let save = state
             .begin_save_task()
@@ -180,6 +187,7 @@ fn multipart(
 ) -> Result<Form, String> {
     let mut fields = serde_json::to_value(metadata).map_err(|_| "反馈信息无效")?;
     fields["project"] = "nioh3".into();
+    fields["deviceHistory"] = true.into();
     let mut form = Form::new().text("metadata", fields.to_string());
     if images.len() > MAX_IMAGES {
         return Err(format!("最多添加 {MAX_IMAGES} 张截图"));
@@ -234,7 +242,10 @@ fn multipart(
     Ok(form)
 }
 
-async fn ready_client(endpoint: &str) -> Result<reqwest::Client, String> {
+const HISTORY: &str = "x-feedback-history";
+const REPLY_COUNTS: &str = "x-feedback-reply-counts";
+
+async fn ready_client(endpoint: &str, capability: &str) -> Result<reqwest::Client, String> {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let builder = reqwest::Client::builder();
@@ -258,34 +269,125 @@ async fn ready_client(endpoint: &str) -> Result<reqwest::Client, String> {
     if ready.status() != 204 {
         return Err("反馈服务暂未开放，请稍后重试。".into());
     }
+    if ready
+        .headers()
+        .get(capability)
+        .and_then(|v| v.to_str().ok())
+        != Some("1")
+    {
+        return Err("反馈服务正在升级，请稍后重试。".into());
+    }
     Ok(client)
+}
+
+const INVALID_IDENTITY: &str =
+    "本机反馈凭证验证失败，无法访问反馈，请检查是否恢复了原来的应用数据。";
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Reply {
+    message: String,
+    created_at: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Ticket {
+    id: String,
+    r#type: String,
+    description: String,
+    created_at: String,
+    status: String,
+    replies: Vec<Reply>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct History {
+    total: usize,
+    items: Vec<Ticket>,
+}
+
+#[tauri::command]
+pub async fn feedback_history(app: AppHandle, page: u32) -> Result<History, String> {
+    let endpoint = feedback_endpoint(LOCAL_DEV, option_env!("NIOH3_RELEASE_REPOSITORY"))?;
+    let auth = app.state::<Identity>().authorization()?;
+    let client = ready_client(endpoint, HISTORY).await?;
+    get_feedback(&client, &format!("{endpoint}?page={page}"), auth).await
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplyCount {
+    id: String,
+    reply_count: u32,
+}
+
+#[tauri::command]
+pub async fn feedback_reply_counts(app: AppHandle) -> Result<Vec<ReplyCount>, String> {
+    let endpoint = feedback_endpoint(LOCAL_DEV, option_env!("NIOH3_RELEASE_REPOSITORY"))?;
+    let auth = app.state::<Identity>().authorization()?;
+    load_reply_counts(endpoint, auth).await
+}
+
+async fn load_reply_counts(
+    endpoint: &str,
+    auth: reqwest::header::HeaderValue,
+) -> Result<Vec<ReplyCount>, String> {
+    // Older servers ignore the view parameter and would return a full page of tickets.
+    let client = ready_client(endpoint, REPLY_COUNTS).await?;
+    get_feedback(&client, &format!("{endpoint}?view=reply-counts"), auth).await
+}
+
+async fn get_feedback<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    url: &str,
+    auth: reqwest::header::HeaderValue,
+) -> Result<T, String> {
+    let response = client
+        .get(url)
+        .header(reqwest::header::AUTHORIZATION, auth)
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|_| NETWORK)?;
+    match response.status().as_u16() {
+        200 => {}
+        401 => return Err(INVALID_IDENTITY.into()),
+        _ => return Err(NETWORK.into()),
+    }
+    let bytes = response.bytes().await.map_err(|_| NETWORK)?;
+    serde_json::from_slice(&bytes).map_err(|_| NETWORK.into())
 }
 
 #[tauri::command]
 pub async fn submit_feedback(app: AppHandle, request: Submission) -> Result<String, String> {
     let endpoint = feedback_endpoint(LOCAL_DEV, option_env!("NIOH3_RELEASE_REPOSITORY"))?;
-    let client = ready_client(endpoint).await?;
+    let auth = app.state::<Identity>().authorization()?;
+    let client = ready_client(endpoint, HISTORY).await?;
     let raw = match request.save {
         Some(save) => Some(run_save_task(app, move |_, state| read_confirmed(state, &save)).await?),
         None => None,
     };
     let form = multipart(request.metadata, request.images, request.logs, raw)?;
-    post_feedback(client, endpoint, form).await
+    post_feedback(&client, endpoint, auth, form).await
 }
 
 async fn post_feedback(
-    client: reqwest::Client,
+    client: &reqwest::Client,
     endpoint: &str,
+    auth: reqwest::header::HeaderValue,
     form: Form,
 ) -> Result<String, String> {
     let response = client
         .post(endpoint)
+        .header(reqwest::header::AUTHORIZATION, auth)
         .multipart(form)
         .send()
         .await
         .map_err(|_| NETWORK)?;
     match response.status().as_u16() {
         201 => {}
+        401 => return Err(INVALID_IDENTITY.into()),
         400 | 413 | 415 => return Err("请检查描述长度、截图和附件格式或大小。".into()),
         429 => return Err("提交频繁，请稍后再试。".into()),
         507 => return Err("反馈存储空间已满，请稍后再试。".into()),
@@ -433,8 +535,30 @@ fn feedback_loopback_multipart() {
         if port == 3100 {
             assert_eq!(endpoint, feedback_endpoint(LOCAL_DEV, None).unwrap());
         }
-        let client = ready_client(&endpoint).await.unwrap();
-        let id = post_feedback(client, &endpoint, form).await.unwrap();
+        let client = ready_client(&endpoint, HISTORY).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let auth = || {
+            Identity::initialize(Some(dir.path()), true)
+                .authorization()
+                .unwrap()
+        };
+        let id = post_feedback(&client, &endpoint, auth(), form)
+            .await
+            .unwrap();
+        let counts = load_reply_counts(&endpoint, auth()).await.unwrap();
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts[0].id, id);
+        assert_eq!(counts[0].reply_count, 0);
+        let history: History = get_feedback(&client, &format!("{endpoint}?page=1"), auth())
+            .await
+            .unwrap();
+        assert_eq!(history.total, 1);
+        assert_eq!(history.items[0].id, id);
+        assert_eq!(
+            history.items[0].description,
+            "【本地联调测试】装备观星 · 合成存档、截图和日志"
+        );
+        assert!(history.items[0].replies.is_empty());
         println!("本地测试反馈编号 {id}");
     });
 }

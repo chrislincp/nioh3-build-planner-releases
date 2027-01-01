@@ -606,7 +606,7 @@ impl ScrollRules {
     }
 
     /// Predict how many post-unlock clears from current `pity` until painting (`添画`) succeeds.
-    /// Returns 1-based relative clear count (1 = next clear succeeds), or None if already painted/ineligible.
+    /// Counts eligible attempts only, including the successful one.
     pub fn clears_until_painting(&self, seed: u32, current_pity: u8) -> Result<u8, String> {
         let base = self.param(0xD56F)? * 0.01_f32;
         let step = self.param(0xAA65)? * 0.01_f32;
@@ -623,7 +623,7 @@ impl ScrollRules {
                 return Ok(offset + 1);
             }
         }
-        Ok(17)
+        Err("未能在添画判定范围内找到成功轮次".into())
     }
 
     /// Predict finishing touches (`画龙点睛`) 1-based success attempt count from zero pity.
@@ -685,6 +685,10 @@ impl ScrollRules {
         }
     }
 
+    fn finishing_grade(grade: u8, revision: u8) -> u8 {
+        (grade + 1).min(if revision > 1 { 5 } else { 4 })
+    }
+
     /// Build the exact Grace pool for `0x2504E44` at `target_grade` (4 or 5) and predict the resulting Grace.
     pub fn predict_finishing_grace(
         &self,
@@ -694,7 +698,7 @@ impl ScrollRules {
         revision: u8,
     ) -> Result<(u8, u16, u16), String> {
         let ng = Self::playthrough(item_id)?;
-        let new_grade = (current_grade + 1).min(if revision > 1 { 5 } else { 4 });
+        let new_grade = Self::finishing_grade(current_grade, revision);
         let mask = u16::from(Self::grace_mask(item_id, seed));
         let mut pool: Vec<(u16, u32)> = Vec::new();
         for eff in &self.effects {
@@ -758,57 +762,89 @@ impl ScrollRules {
         has_special_slot: bool,
         catalog: &GameCatalog,
     ) -> Result<Vec<ScrollPoolOption>, String> {
+        self.target_options(item_id, &[grade], level, has_special_slot, catalog)
+    }
+
+    /// Include the discrete values of both grades. Actual per-round draws
+    /// still use the grade at the instant of the draw.
+    pub fn planning_targets(
+        &self,
+        state: &ScrollSimState,
+        forecast: &ScrollForecast,
+        catalog: &GameCatalog,
+    ) -> Result<Vec<ScrollPoolOption>, String> {
+        let upgraded = forecast.finishing_new_rarity.unwrap_or(state.rarity);
+        let grades = [state.rarity, upgraded];
+        self.target_options(
+            state.item_id,
+            if upgraded == state.rarity { &grades[..1] } else { &grades },
+            state.level,
+            state.has_special_pool_slot(),
+            catalog,
+        )
+    }
+
+    fn target_options(
+        &self,
+        item_id: u16,
+        grades: &[u8],
+        level: u16,
+        has_special_slot: bool,
+        catalog: &GameCatalog,
+    ) -> Result<Vec<ScrollPoolOption>, String> {
         let mut by_prefix: HashMap<u16, ScrollPoolOption> = HashMap::new();
         let mut values_by_prefix: HashMap<u16, BTreeSet<i32>> = HashMap::new();
-        for eff in self.eligible_effects_for_scroll(item_id, grade, has_special_slot)? {
-            let Some(grp) = self.groups.get(&eff.group_key) else {
-                continue;
-            };
-            let (min_v, max_v) = self.value_range(eff, grade, level);
-            values_by_prefix
-                .entry(eff.group_key)
-                .or_default()
-                .extend(self.possible_values(eff, grade, level));
-            let tpl = catalog.effect_templates.get(&eff.group_key);
-            let name = tpl
-                .map(|t| t.name.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("词条 {:#06X}", eff.group_key));
-            let min_fmt = tpl
-                .map(|t| t.format_value(min_v.max(0) as u32))
-                .unwrap_or_else(|| min_v.to_string());
-            let max_fmt = tpl
-                .map(|t| t.format_value(max_v.max(0) as u32))
-                .unwrap_or_else(|| max_v.to_string());
+        for &grade in grades {
+            for eff in self.eligible_effects_for_scroll(item_id, grade, has_special_slot)? {
+                let Some(grp) = self.groups.get(&eff.group_key) else {
+                    continue;
+                };
+                let (min_v, max_v) = self.value_range(eff, grade, level);
+                values_by_prefix
+                    .entry(eff.group_key)
+                    .or_default()
+                    .extend(self.possible_values(eff, grade, level));
+                let tpl = catalog.effect_templates.get(&eff.group_key);
+                let name = tpl
+                    .map(|t| t.name.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("词条 {:#06X}", eff.group_key));
+                let min_fmt = tpl
+                    .map(|t| t.format_value(min_v.max(0) as u32))
+                    .unwrap_or_else(|| min_v.to_string());
+                let max_fmt = tpl
+                    .map(|t| t.format_value(max_v.max(0) as u32))
+                    .unwrap_or_else(|| max_v.to_string());
 
-            by_prefix
-                .entry(eff.group_key)
-                .and_modify(|entry| {
-                    if min_v < entry.min_raw_value {
-                        entry.min_raw_value = min_v;
-                        entry.min_formatted = min_fmt.clone();
-                    }
-                    if max_v > entry.max_raw_value {
-                        entry.max_raw_value = max_v;
-                        entry.max_formatted = max_fmt.clone();
-                    }
-                    entry.is_star |= eff.is_star_row();
-                    entry.is_special_pool |= eff.is_special_pool();
-                })
-                .or_insert(ScrollPoolOption {
-                    prefix: eff.group_key,
-                    name,
-                    category: grp.category,
-                    conflict_lo: grp.conflict_lo,
-                    conflict_hi: grp.conflict_hi,
-                    min_raw_value: min_v,
-                    max_raw_value: max_v,
-                    min_formatted: min_fmt,
-                    max_formatted: max_fmt,
-                    values: Vec::new(),
-                    is_star: eff.is_star_row(),
-                    is_special_pool: eff.is_special_pool(),
-                });
+                by_prefix
+                    .entry(eff.group_key)
+                    .and_modify(|entry| {
+                        if min_v < entry.min_raw_value {
+                            entry.min_raw_value = min_v;
+                            entry.min_formatted = min_fmt.clone();
+                        }
+                        if max_v > entry.max_raw_value {
+                            entry.max_raw_value = max_v;
+                            entry.max_formatted = max_fmt.clone();
+                        }
+                        entry.is_star |= eff.is_star_row();
+                        entry.is_special_pool |= eff.is_special_pool();
+                    })
+                    .or_insert(ScrollPoolOption {
+                        prefix: eff.group_key,
+                        name,
+                        category: grp.category,
+                        conflict_lo: grp.conflict_lo,
+                        conflict_hi: grp.conflict_hi,
+                        min_raw_value: min_v,
+                        max_raw_value: max_v,
+                        min_formatted: min_fmt,
+                        max_formatted: max_fmt,
+                        values: Vec::new(),
+                        is_star: eff.is_star_row(),
+                        is_special_pool: eff.is_special_pool(),
+                    });
+            }
         }
         for (prefix, entry) in &mut by_prefix {
             if entry.min_raw_value < entry.max_raw_value {
@@ -882,6 +918,24 @@ impl ScrollSlotState {
         tail_1: 0,
     };
 
+    fn replaced_by(self, candidate: &CandidateEffect) -> Self {
+        Self {
+            prefix: candidate.prefix,
+            raw_id: u32::from(candidate.effect_id),
+            raw_value: candidate.raw_value,
+            roll: candidate.roll,
+            meta_b9: (self.meta_b9 & 0xC0) | (candidate.category & 0x3F),
+            meta_b10: if candidate.is_star { 0x04 } else { 0 },
+            tail_1: self.tail_1,
+        }
+    }
+
+    pub(crate) fn group_key(&self, rules: &ScrollRules) -> u16 {
+        u16::try_from(self.raw_id).ok()
+            .and_then(|id| rules.effect(id))
+            .map_or(self.prefix, |effect| effect.group_key)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.prefix == 0 || self.raw_id == 0 || self.raw_id == u32::MAX
     }
@@ -917,7 +971,104 @@ pub struct ScrollSimState {
     pub slots: [ScrollSlotState; 7],
 }
 
+/// One-based rerolls after the unlock clear.
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollForecast {
+    pub finishing_clears_needed: Option<u16>,
+    pub finishing_new_rarity: Option<u8>,
+    pub painting_clears_needed: Option<u16>,
+}
+
 impl ScrollSimState {
+    fn pending_masterpiece(&self) -> Option<usize> {
+        self.unfinished_masterpiece_slot().filter(|_| !self.is_finished())
+    }
+
+    /// The unlock clear spends an attempt but never advances rerolls or either pity counter.
+    /// Limit the fill to the fresh revision-2 masterpiece layout seen in paired saves.
+    pub fn reroll_start(&self, rules: &ScrollRules) -> Result<Self, String> {
+        let mut start = self.clone();
+        if self.unlocked {
+            return Ok(start);
+        }
+        start.unlocked = true;
+        start.flags_u32 |= 0x0900_0000;
+        start.remaining_attempts = start.remaining_attempts.saturating_sub(1);
+        if self.revision != 2 || self.rarity != 4 || self.counter != 0 || self.pity != 0
+            || self.is_painted() || self.pending_masterpiece() != Some(4) || self.slots[4].roll != 0
+            || self.occupied_count() != 5 || self.slots[4].is_empty()
+            || self.slots[..4].iter().any(|s| s.is_empty() || s.is_grace())
+        {
+            return Ok(start);
+        }
+
+        let mode = rules.mode_from_seed(self.revision, self.seed)?;
+        let reveal = rules.weight_column(self.item_id, mode, true)?;
+        let fill = rules.weight_column(self.item_id, mode, false)?;
+        // First apply at most one star upgrade. For the fill, regenerate alternatives
+        // against the updated layout at temporary R5. Only their exclusions survive.
+        for (column, first) in [(reveal, true), (fill, false)] {
+            let mut prior = Vec::with_capacity(4);
+            for i in 0..4 {
+                let old = start.slots[i];
+                if old.is_fixed() {
+                    continue;
+                }
+                let candidate = generate_slot_candidate(rules, &start, i, column, &prior, false)?;
+                if first && !old.is_star() && candidate.is_star {
+                    start.slots[i] = old.replaced_by(&candidate);
+                    break;
+                }
+                prior.push(candidate.prefix);
+            }
+            if first {
+                start.rarity = 5;
+            } else {
+                let added = generate_slot_candidate(rules, &start, 5, column, &prior, true)?;
+                start.slots[5] = start.slots[4];
+                start.slots[4] = ScrollSlotState::EMPTY.replaced_by(&added);
+                start.rarity = self.rarity;
+            }
+        }
+        Ok(start)
+    }
+
+    fn can_paint_at(&self, rules: &ScrollRules, grade: u8) -> bool {
+        let occupied = self.occupied_count();
+        !self.is_painted()
+            && occupied < rules.max_slots_with_painting(grade)
+            && self.slots.get(occupied).is_some_and(|s| s.is_empty())
+    }
+
+    pub fn forecast(&self, rules: &ScrollRules) -> Result<ScrollForecast, String> {
+        if !self.unlocked {
+            return self.reroll_start(rules)?.forecast(rules);
+        }
+        let finishing_clears_needed = match self.pending_masterpiece() {
+            Some(slot) => rules.clears_until_finishing(self.seed, self.slots[slot].roll)?,
+            None => None,
+        };
+        let finishing_new_rarity = finishing_clears_needed
+            .map(|_| ScrollRules::finishing_grade(self.rarity, self.revision));
+        // A pending masterpiece takes the entire clear, even when there is room.
+        let wait = if self.pending_masterpiece().is_none() && self.can_paint_at(rules, self.rarity) {
+            Some(0)
+        } else {
+            finishing_clears_needed.zip(finishing_new_rarity)
+                .filter(|&(_, grade)| self.can_paint_at(rules, grade))
+                .map(|(round, _)| round)
+        };
+        let painting_clears_needed = match wait {
+            Some(n) => Some(n + u16::from(rules.clears_until_painting(self.seed, self.pity)?)),
+            None => None,
+        };
+        Ok(ScrollForecast {
+            finishing_clears_needed,
+            finishing_new_rarity,
+            painting_clears_needed,
+        })
+    }
+
     pub fn from_inventory_item(item: &InventoryItem) -> Result<Self, String> {
         if !matches!(item.location, ItemLocation::Scrolls) {
             return Err("所选物品不是绘卷".into());
@@ -934,6 +1085,13 @@ impl ScrollSimState {
             0
         });
         let mut slots = [ScrollSlotState::EMPTY; 7];
+        for residual in &item.scroll_residuals {
+            if let Some(sl) = slots.get_mut(usize::from(residual.slot)) {
+                sl.raw_id = residual.raw_id;
+                sl.roll = residual.roll;
+                sl.tail_1 = residual.tail_1;
+            }
+        }
         for e in &item.effects {
             let idx = e.slot as usize;
             if idx < 7 {
@@ -972,7 +1130,11 @@ impl ScrollSimState {
             let so = 0x34 + i * 0x18;
             let raw_id = u32_le(rec, so + 4);
             let prefix = u16_le(rec, so);
-            if prefix != 0 && raw_id != 0 && raw_id != u32::MAX {
+            if prefix == 0 {
+                slots[i].raw_id = raw_id;
+                slots[i].roll = rec[so + 12];
+                slots[i].tail_1 = u32_le(rec, so + 20);
+            } else if raw_id != 0 && raw_id != u32::MAX {
                 slots[i] = ScrollSlotState {
                     prefix,
                     raw_id,
@@ -1065,6 +1227,7 @@ pub struct PaintingOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoundPrediction {
+    pub finishing: Option<(usize, PaintingTicket)>,
     pub candidates: Vec<CandidateEffect>,
     pub painting: PaintingOutcome,
 }
@@ -1134,18 +1297,15 @@ fn generate_slot_candidate(
         if j == slot || sj.is_empty() {
             continue;
         }
-        existing_groups.push(sj.prefix);
+        // The stored prefix can be stale. Resolve the exclusion group by effect ID.
+        existing_groups.push(sj.group_key(rules));
         let cat = sj.category() as usize;
         if cat < 32 && caps[cat] > 0 && (sj.meta_b10 & 3) == 0 {
             caps[cat] -= 1;
         }
     }
-    let old_eid = if painting || selected.is_empty() {
-        None
-    } else {
-        Some((selected.raw_id & 0xFFFF) as u16)
-    };
-    let special_pool = !painting && selected.is_special_pool();
+    let old_eid = u16::try_from(selected.raw_id).ok().filter(|&id| id != 0);
+    let special_pool = selected.is_special_pool();
     let pool = rules.candidates_pool(
         state.item_id,
         state.rarity,
@@ -1181,8 +1341,11 @@ fn generate_slot_candidate(
     })
 }
 
-/// Predict all replaceable slot candidates and painting (`添画`) outcome for the next clear.
+/// Predict pre-promotion replacements and both events on the next clear.
 pub fn predict_round(rules: &ScrollRules, state: &ScrollSimState) -> Result<RoundPrediction, String> {
+    if !state.unlocked {
+        return predict_round(rules, &state.reroll_start(rules)?);
+    }
     ScrollRules::playthrough(state.item_id)?;
     let mode = rules.mode_from_seed(state.revision, state.seed)?;
     let col_reroll = rules.weight_column(state.item_id, mode, true)?;
@@ -1198,15 +1361,16 @@ pub fn predict_round(rules: &ScrollRules, state: &ScrollSimState) -> Result<Roun
         candidates.push(cand);
     }
 
-    let occupied = state.occupied_count();
-    let max_slots = rules.max_slots_with_painting(state.rarity);
-    let eligible = occupied < max_slots
-        && !state.is_painted()
-        && state.slots.get(occupied).is_some_and(|s| s.is_empty());
+    let finishing = match state.pending_masterpiece() {
+        Some(slot) => Some((slot, rules.finishing_step_ticket(state.seed, state.slots[slot].roll)?)),
+        None => None,
+    };
+    let eligible = finishing.is_none() && state.can_paint_at(rules, state.rarity);
     let ticket = rules.painting_ticket(state.seed, state.pity)?;
     let will_succeed = eligible && ticket.success;
 
     Ok(RoundPrediction {
+        finishing,
         candidates,
         painting: PaintingOutcome {
             eligible,
@@ -1222,7 +1386,20 @@ pub fn step(
     state: &ScrollSimState,
     action: ScrollAction,
 ) -> Result<StepOutcome, String> {
-    let pred = predict_round(rules, state)?;
+    if !state.unlocked {
+        return step(rules, &state.reroll_start(rules)?, action);
+    }
+    step_with_prediction(rules, state, action, predict_round(rules, state)?)
+}
+
+/// All actions from the same search node share its pre-action candidates
+/// and event tickets. The added effect itself depends on the chosen action.
+pub(crate) fn step_with_prediction(
+    rules: &ScrollRules,
+    state: &ScrollSimState,
+    action: ScrollAction,
+    pred: RoundPrediction,
+) -> Result<StepOutcome, String> {
     let mode = rules.mode_from_seed(state.revision, state.seed)?;
     let col_paint = rules.weight_column(state.item_id, mode, false)?;
 
@@ -1234,18 +1411,7 @@ pub fn step(
             .iter()
             .find(|c| c.slot == slot)
             .ok_or_else(|| format!("槽位 {slot} 本轮不可替换"))?;
-        let old = next.slots[slot];
-        let new_b9 = (old.meta_b9 & 0xC0) | (cand.category & 0x3F);
-        let new_b10 = if cand.is_star { 0x04 } else { 0x00 };
-        next.slots[slot] = ScrollSlotState {
-            prefix: cand.prefix,
-            raw_id: u32::from(cand.effect_id),
-            raw_value: cand.raw_value,
-            roll: cand.roll,
-            meta_b9: new_b9,
-            meta_b10: new_b10,
-            tail_1: old.tail_1,
-        };
+        next.slots[slot] = next.slots[slot].replaced_by(cand);
     }
 
     next.counter = next
@@ -1259,116 +1425,107 @@ pub fn step(
     let mut finishing_grace: Option<CandidateEffect> = None;
     let mut finishing_new_rarity: Option<u8> = None;
     let mut finishing_moved_slot: Option<(usize, usize)> = None;
-    if !next.is_finished() {
-        if let Some(um_slot) = next.unfinished_masterpiece_slot() {
-            let um_pity = next.slots[um_slot].roll.min(100);
-            let ft = rules.finishing_step_ticket(next.seed, um_pity)?;
-            if ft.success {
-                let (new_grade, grace_eid, grace_prefix) = rules.predict_finishing_grace(
-                    next.item_id,
-                    next.seed,
-                    next.rarity,
-                    next.revision,
-                )?;
-                next.rarity = new_grade;
-                next.slots[um_slot] = ScrollSlotState {
-                    prefix: grace_prefix,
-                    raw_id: u32::from(grace_eid),
-                    raw_value: 0,
-                    roll: 0,
-                    meta_b9: 0,
-                    meta_b10: 0x82,
-                    tail_1: 0,
-                };
-                // Sort Grace to the last occupied slot if earlier slots follow it.
-                let last_occ = next.occupied_count().saturating_sub(1);
-                let final_grace_slot = if um_slot < last_occ {
-                    let grace_entry = next.slots[um_slot];
-                    for idx in um_slot..last_occ {
-                        next.slots[idx] = next.slots[idx + 1];
-                    }
-                    next.slots[last_occ] = grace_entry;
-                    finishing_moved_slot = Some((um_slot, last_occ));
-                    last_occ
-                } else {
-                    um_slot
-                };
-                next.flags_u32 |= FINISHED_FLAG_BIT;
+    if let Some((um_slot, ft)) = pred.finishing {
+        if ft.success {
+            let (new_grade, grace_eid, grace_prefix) = rules.predict_finishing_grace(
+                next.item_id,
+                next.seed,
+                next.rarity,
+                next.revision,
+            )?;
+            let grace_category = rules.group(grace_prefix)
+                .ok_or_else(|| format!("missing grace group {grace_prefix:#06x}"))?
+                .category as u8;
+            next.rarity = new_grade;
+            next.slots[um_slot] = ScrollSlotState {
+                prefix: grace_prefix,
+                raw_id: u32::from(grace_eid),
+                raw_value: 0,
+                roll: 0,
+                meta_b9: grace_category,
+                meta_b10: 0x82,
+                tail_1: 0,
+            };
+            // Sort Grace to the last occupied slot if earlier slots follow it.
+            let last_occ = next.occupied_count().saturating_sub(1);
+            let final_grace_slot = if um_slot < last_occ {
+                let grace_entry = next.slots[um_slot];
+                for idx in um_slot..last_occ {
+                    next.slots[idx] = next.slots[idx + 1];
+                }
+                next.slots[last_occ] = grace_entry;
+                finishing_moved_slot = Some((um_slot, last_occ));
+                last_occ
+            } else {
+                um_slot
+            };
+            next.flags_u32 |= FINISHED_FLAG_BIT;
 
-                // 0x250008C: when reaching R5, upgrade existing non-Grace rolls in [90, 100] keeping max.
-                if new_grade >= 5 {
-                    let d = next.seed & DISPLAY_SEED_MASK;
-                    let g: u32 = 5;
-                    let rng_seed = g
-                        .wrapping_add(d)
-                        .wrapping_shl(16)
-                        .wrapping_add(g)
-                        .wrapping_add(d >> 16);
-                    let mut up_rng = LcgStream::new(rng_seed);
-                    let vlevel = ScrollRules::value_level(new_grade, next.level);
-                    for sl in &mut next.slots {
-                        if sl.is_empty() || sl.is_grace() {
-                            continue;
-                        }
-                        let new_roll = rules.roll_percentile(5, &mut up_rng)?;
-                        if new_roll > sl.roll {
-                            sl.roll = new_roll;
-                            if let Some(eff) = rules.effect((sl.raw_id & 0xFFFF) as u16) {
-                                sl.raw_value = rules.normalize_value(eff, new_roll, vlevel);
-                            }
+            // 0x250008C: when reaching R5, upgrade existing non-Grace rolls in [90, 100] keeping max.
+            if new_grade >= 5 {
+                let d = next.seed & DISPLAY_SEED_MASK;
+                let g: u32 = 5;
+                let rng_seed = g
+                    .wrapping_add(d)
+                    .wrapping_shl(16)
+                    .wrapping_add(g)
+                    .wrapping_add(d >> 16);
+                let mut up_rng = LcgStream::new(rng_seed);
+                let vlevel = ScrollRules::value_level(new_grade, next.level);
+                for sl in &mut next.slots {
+                    if sl.is_empty() || sl.is_grace() {
+                        continue;
+                    }
+                    let new_roll = rules.roll_percentile(5, &mut up_rng)?;
+                    if new_roll > sl.roll {
+                        sl.roll = new_roll;
+                        if let Some(eff) = rules.effect((sl.raw_id & 0xFFFF) as u16) {
+                            sl.raw_value = rules.normalize_value(eff, new_roll, vlevel);
                         }
                     }
                 }
-
-                finishing_triggered = true;
-                finishing_new_rarity = Some(new_grade);
-                finishing_grace = Some(CandidateEffect {
-                    slot: final_grace_slot,
-                    effect_id: grace_eid,
-                    prefix: grace_prefix,
-                    raw_value: 0,
-                    roll: 0,
-                    category: 0,
-                    is_star: false,
-                    is_special_pool: false,
-                });
-            } else {
-                next.slots[um_slot].roll = next.slots[um_slot].roll.saturating_add(1);
             }
+
+            finishing_triggered = true;
+            finishing_new_rarity = Some(new_grade);
+            finishing_grace = Some(CandidateEffect {
+                slot: final_grace_slot,
+                effect_id: grace_eid,
+                prefix: grace_prefix,
+                raw_value: 0,
+                roll: 0,
+                category: grace_category,
+                is_star: false,
+                is_special_pool: false,
+            });
+        } else {
+            next.slots[um_slot].roll = next.slots[um_slot].roll.saturating_add(1);
         }
     }
 
-    // 2. Revision (`添画`, 0x236DB38 -> 0x24FEF04) runs after Finishing Touches.
-    let occupied_after_ft = next.occupied_count();
-    let max_slots_after_ft = rules.max_slots_with_painting(next.rarity);
-    let paint_eligible_now = occupied_after_ft < max_slots_after_ft
-        && !next.is_painted()
-        && next.slots.get(occupied_after_ft).is_some_and(|s| s.is_empty());
-    let paint_will_succeed = paint_eligible_now && pred.painting.ticket.success;
-
+    // Insert an already eligible effect after resolving any change in rarity.
     let mut painting_swapped_slots: Option<(usize, usize)> = None;
-    let (painting_triggered, painting_effect) = if paint_will_succeed {
-        let target_slot = occupied_after_ft;
+    let (painting_triggered, painting_effect) = if pred.painting.will_succeed {
+        let target_slot = next.occupied_count();
         let mut added = generate_slot_candidate(rules, &next, target_slot, col_paint, &[], true)?;
-        next.slots[target_slot] = ScrollSlotState {
-            prefix: added.prefix,
-            raw_id: u32::from(added.effect_id),
-            raw_value: added.raw_value,
-            roll: added.roll,
-            meta_b9: added.category & 0x3F,
-            meta_b10: if added.is_star { 0x04 } else { 0x00 },
-            tail_1: 0,
-        };
+        let tail_1 = next.slots[target_slot].tail_1 & SPECIAL_POOL_TAIL_BIT;
+        next.slots[target_slot] = ScrollSlotState { tail_1, ..ScrollSlotState::EMPTY }.replaced_by(&added);
+        for sl in next.slots.iter_mut().filter(|s| !s.is_empty()) {
+            sl.prefix = sl.group_key(rules);
+        }
         // Native insertion sorts the newly painted effect before a trailing Grace slot.
         if target_slot > 0 && next.slots[target_slot - 1].is_grace() {
             next.slots.swap(target_slot - 1, target_slot);
             added.slot = target_slot - 1;
+            if let Some(grace) = &mut finishing_grace {
+                grace.slot = target_slot;
+            }
             painting_swapped_slots = Some((target_slot - 1, target_slot));
         }
         next.flags_u32 |= PAINTED_FLAG_BIT;
         (true, Some(added))
     } else {
-        if paint_eligible_now {
+        if pred.painting.eligible {
             next.pity = next.pity.saturating_add(1);
         }
         (false, None)

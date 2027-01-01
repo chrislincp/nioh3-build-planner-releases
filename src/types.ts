@@ -88,6 +88,7 @@ export interface InventoryItem {
   set_name: string | null;
   star_count: number;
   affix_slot_count: number;
+  scroll_residuals?: { slot: number; raw_id: number; roll: number; tail_1: number }[];
   stat_reqs: number[];
   has_unknown_fields: boolean;
   scroll_unlocked: boolean | null;
@@ -98,6 +99,7 @@ export interface InventoryItem {
   scroll_pity?: number | null;
   scroll_painted?: boolean | null;
   scroll_raw_flags?: number | null;
+  scroll_seventh_affix_round?: number;
   item_seed?: number;
   reroll_count?: number;
   item_raw_flags?: number;
@@ -569,6 +571,26 @@ export interface PlannedRoute {
   final_slots: FormattedSlot[];
 }
 
+export interface ScrollTrialChoice {
+  action: ScrollAction;
+  replacement: FormattedCandidate | null;
+  painting: FormattedCandidate | null;
+}
+
+export interface ScrollTrial {
+  slots: FormattedSlot[];
+  rarity: number;
+  protected_slots: number[];
+  history: { choice: ScrollTrialChoice; grace: FormattedCandidate | null }[];
+  choices: ScrollTrialChoice[];
+  finishing_in: number | null;
+  painting_in: number | null;
+  keep_painting: FormattedCandidate | null;
+  painted: boolean;
+  remaining: number;
+  refills: number;
+}
+
 export interface ScrollInspectPayload {
   game_build: string;
   supported: boolean;
@@ -581,10 +603,11 @@ export interface ScrollInspectPayload {
   seed_hex: string;
   painting_eligible: boolean;
   painting_clears_needed: number | null;
+  unlock_added_slot?: number | null;
   finishing_clears_needed: number | null;
   finishing_grace_name?: string | null;
   finishing_new_rarity?: number | null;
-  current_slots: FormattedSlot[];
+  start_slots: FormattedSlot[];
   next_round_preview: FormattedCandidate[];
   eligible_targets: ScrollPoolOption[];
 }

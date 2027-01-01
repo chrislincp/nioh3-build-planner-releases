@@ -243,6 +243,32 @@ try {
   assert.match(picker, /匹配 <strong>125<\/strong>/);
   assert.equal(picker.match(/class="item-row r-/g)?.length, 60, 'only the first page should mount');
 
+  // Keep the extra slot available, but summarize only events reached on this route.
+  {
+    const { computeScrollSlotCapacity, scrollRouteEvents } = await vite.ssrLoadModule('/src/components/ScrollPlannerDialog.tsx');
+    const scroll = {
+      unlocked: false, unlock_added_slot: 4, painting_eligible: true,
+      painting_clears_needed: 4, finishing_clears_needed: 3,
+      start_slots: Array.from({ length: 6 }, (_, slot) => ({
+        slot, prefix: 100 + slot, effect_id: slot === 5 ? 1 : 200 + slot, is_fixed: slot === 0,
+      })),
+    };
+    const targets = Array.from({ length: 5 }, (_, prefix) => ({ prefix }));
+    assert.equal(computeScrollSlotCapacity(scroll, [], targets).mutableSlotCapacity, 5);
+    assert.equal(computeScrollSlotCapacity(scroll, [5], targets).overSlotCapacity, false);
+    assert.equal(computeScrollSlotCapacity(scroll, [2, 5], targets).overSlotCapacity, true);
+    assert.equal(computeScrollSlotCapacity({ ...scroll, painting_eligible: false }, [], targets).mutableSlotCapacity, 4);
+    const finish = { round: 3, finishing_triggered: true };
+    const paint = { round: 4, painting_triggered: true, resulting_slots: Array(7) };
+    assert.equal(scrollRouteEvents(scroll, [finish, paint]), '首通增至 6 条 · 第 3 轮加笔 · 第 4 轮添画至 7 条');
+    assert.equal(scrollRouteEvents(scroll, [finish]), '首通增至 6 条 · 第 3 轮加笔');
+    assert.equal(scrollRouteEvents(scroll, [{ round: 1 }]), '首通增至 6 条');
+    const unlocked = { ...scroll, unlocked: true, unlock_added_slot: null };
+    assert.equal(scrollRouteEvents(unlocked, [{ round: 1 }]), '');
+    assert.equal(scrollRouteEvents(unlocked, [{ ...paint, round: 2, resulting_slots: Array(6) }]), '第 2 轮添画至 6 条');
+    assert.doesNotMatch(scrollSrc, /锁定添画|重洗预测|lock_painting|ScrollProgressCard/);
+  }
+
   console.log('Planner UI, de-jargon & SoulCore relaxation regression checks passed.');
 } finally {
   await vite.close();

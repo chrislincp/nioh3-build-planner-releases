@@ -9,6 +9,56 @@ export const pages = {
 } as const;
 const modes = { verified: '已适配', compatible: '兼容模式', read_only: '仅可浏览' };
 
+export type FeedbackType = 'bug' | 'data' | 'suggestion' | 'other';
+export type FeedbackStatus = 'pending' | 'investigating' | 'needs_info' | 'fixed' | 'closed';
+
+export const FEEDBACK_TYPE_LABELS: Record<FeedbackType, string> = {
+  bug: '功能异常',
+  data: '数据错误',
+  suggestion: '功能建议',
+  other: '其他',
+};
+
+export function formatFeedbackTime(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '未知时间';
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) return trimmed;
+  return new Date(parsed).toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+export interface FeedbackReply {
+  message: string;
+  createdAt: string;
+}
+
+export interface FeedbackHistoryItem {
+  id: string;
+  type: FeedbackType;
+  description: string;
+  createdAt: string;
+  status: FeedbackStatus;
+  replies: FeedbackReply[];
+}
+
+export interface FeedbackHistoryPage {
+  total: number;
+  items: FeedbackHistoryItem[];
+}
+
+export const FEEDBACK_HISTORY_PAGE_SIZE = 20;
+
+export function feedbackHistoryPageCount(total: number): number {
+  return Math.max(1, Math.ceil(total / FEEDBACK_HISTORY_PAGE_SIZE));
+}
+
 interface Preview {
   save?: {
     slot: string;
@@ -78,5 +128,25 @@ export async function sendFeedback({ info, preview, context }: FeedbackDraft, fo
     return await invoke<string>('submit_feedback', { request });
   } catch (error) {
     throw new Error(String(error));
+  }
+}
+
+interface FeedbackReplyCount {
+  id: string;
+  replyCount: number;
+}
+
+export async function fetchFeedbackReplyCounts() {
+  if (!isTauriRuntime()) throw new Error('请在桌面客户端查看我的反馈。');
+  return invoke<FeedbackReplyCount[]>('feedback_reply_counts');
+}
+
+export async function fetchFeedbackHistory(page = 1): Promise<FeedbackHistoryPage> {
+  if (!isTauriRuntime()) throw new Error('请在桌面客户端查看我的反馈。');
+  const safePage = Number.isFinite(page) ? Math.max(1, Math.trunc(page)) : 1;
+  try {
+    return await invoke<FeedbackHistoryPage>('feedback_history', { page: safePage });
+  } catch (error) {
+    throw new Error(error instanceof Error ? error.message : String(error));
   }
 }

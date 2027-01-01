@@ -31,5 +31,5 @@ Thumbs.db
 Desktop.ini
 __pycache__/
 
-# Tauri local macOS schema
-/src-tauri/gen/schemas/macOS-schema.json
+# Tauri regenerates platform-specific editor schemas during Cargo builds
+/src-tauri/gen/schemas/

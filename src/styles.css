@@ -649,6 +649,19 @@ main.stage-main {
   color: var(--muted);
 }
 
+.plan-card-materials {
+  width: 100%;
+  justify-content: space-between;
+  margin-top: 0.4rem;
+  padding-inline: 0;
+}
+
+.plan-card-materials > span:last-child {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+}
+
 .workshop-sidebar {
   min-width: 0;
 }
@@ -669,6 +682,7 @@ main.stage-main {
 
 .workshop-sidebar-actions button {
   flex: 1 0 auto;
+  padding-inline: 0.4rem;
 }
 
 .import-banner {
@@ -1446,6 +1460,21 @@ dialog.snapshot-loading[open] {
   gap: 0.5rem;
 }
 
+.scroll-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.scroll-id > span:first-child {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  user-select: text;
+}
+
 .inspector-meta-row {
   display: flex;
   align-items: center;
@@ -1660,6 +1689,16 @@ dialog.snapshot-loading[open] {
   gap: 0.4rem;
 }
 
+.item-search-header {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.item-search-header .combobox-logic-hint {
+  flex-basis: 100%;
+  text-align: right;
+}
+
 .combobox-logic-hint {
   font-size: 0.7rem;
   color: var(--subtle);
@@ -1694,6 +1733,21 @@ dialog.snapshot-loading[open] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.scroll-item-row .item-row-top {
+  min-width: 0;
+}
+
+.item-list-fixed .scroll-item-row .item-name-group {
+  flex-wrap: wrap;
+}
+
+.scroll-row-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: inherit;
+  max-width: 100%;
 }
 
 .item-list-fixed .equipment-summary {
@@ -2873,6 +2927,105 @@ dialog.panel.soul-planner-dialog {
   background: var(--surface-recessed);
 }
 
+.scroll-planner-right .scroll-steps-table-wrap {
+  min-height: 15rem;
+}
+
+.scroll-preview-card {
+  flex: none;
+  font-size: 0.8rem;
+}
+
+.scroll-mode,
+.scroll-trial-slot {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.scroll-mode {
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.scroll-trial {
+  font-size: 0.84rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.scroll-trial-slot > :first-child {
+  color: var(--muted);
+}
+
+.scroll-trial-slot > :nth-child(2) {
+  flex: 1;
+}
+
+.scroll-trial-option {
+  display: block;
+  white-space: normal;
+  flex: none;
+  text-align: left;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--text-strong);
+  border-radius: 8px;
+  padding: 0.5rem 0.7rem;
+  line-height: 1.55;
+  cursor: pointer;
+}
+
+.scroll-trial-option:is(:hover, :focus-visible):enabled {
+  border-color: var(--accent);
+  background: var(--surface-recessed);
+}
+
+.scroll-trial-option > .scroll-pool-note {
+  display: inline-block;
+  margin-left: 0.6rem;
+}
+
+.scroll-trial-paint {
+  color: var(--accent);
+}
+
+.scroll-progress-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.scroll-progress-title {
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.scroll-route-events {
+  margin-top: 0.25rem;
+  color: var(--text-strong);
+  font-weight: 600;
+}
+
+.scroll-progress-subtag,
+.scroll-pool-note {
+  font-size: 0.74rem;
+  color: var(--muted);
+  line-height: 1.4;
+}
+
+.scroll-preview-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.2rem 0.6rem;
+}
+
+@media (max-width: 720px) {
+  .scroll-preview-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .scroll-steps-table-wrap .air-table-wrap { height: 100%; }
 
 .scroll-steps-table th,
@@ -2927,6 +3080,9 @@ dialog.panel.soul-planner-dialog {
 }
 
 .scroll-action-tag {
+  height: auto;
+  padding-block: 0.2rem;
+  border-radius: 8px;
   white-space: normal;
   line-height: 1.35;
 }
@@ -2940,6 +3096,17 @@ dialog.panel.soul-planner-dialog {
   display: flex;
   flex-wrap: wrap;
   gap: 0.26rem;
+}
+
+.scroll-after-list.is-stacked {
+  flex-flow: column nowrap;
+  align-items: flex-start;
+  gap: 0.15rem;
+}
+
+.scroll-after-list.is-stacked .scroll-after-pill {
+  max-width: 100%;
+  padding-block: 0.08rem;
 }
 
 .scroll-after-pill {

@@ -1,6 +1,6 @@
 import type { InventoryItem, StyleKind, TemplateScope } from '../types';
 import { defaultItemSearch, isVisibleSetName, itemMatcher, type useItemSearchOptions } from './ItemSearchFields';
-import { sortOptions, type SortMode } from './inventorySort';
+import { isWorn, sortOptions, type SortMode } from './inventorySort';
 import { matchesEnhancedArt, matchesWeaponMark, type EnhancedArtMode, type WeaponMark } from './WeaponMark';
 import { matchesStyle } from './useEquipmentStyle';
 
@@ -8,6 +8,14 @@ export const ARMOR_PARTS = ['头盔', '胸甲', '腿甲', '足具'];
 export type StarFilterMode = 'any' | 'none' | `${number}`;
 export type LockFilterMode = 'all' | 'locked' | 'unlocked';
 export type ScrollUnlockFilterMode = 'all' | 'unlocked' | 'unrevealed';
+export const scrollSevenLabel = '仅看7词条绘卷';
+export const wornOnlyLabel = '仅看穿戴中';
+
+export function scrollSevenStatus(item: InventoryItem) {
+  if (item.kind !== 'scroll') return null;
+  if (item.affix_slot_count === 7) return 'owned';
+  return item.scroll_seventh_affix_round ? 'potential' : null;
+}
 
 export interface WarehouseFilters {
   search: typeof defaultItemSearch;
@@ -20,7 +28,9 @@ export interface WarehouseFilters {
   minPlus: number;
   starFilter: StarFilterMode;
   lockFilter: LockFilterMode;
+  wornOnly: boolean;
   scrollUnlockFilter: ScrollUnlockFilterMode;
+  scrollSevenFilter: 'all' | 'both';
   sortBy: SortMode;
   locationTab: 'backpack' | 'storehouse';
 }
@@ -53,7 +63,9 @@ export const defaultWarehouseFilters: WarehouseFilters = {
   minPlus: 0,
   starFilter: 'any',
   lockFilter: 'all',
+  wornOnly: false,
   scrollUnlockFilter: 'all',
+  scrollSevenFilter: 'all',
   sortBy: 'rarity',
   locationTab: 'backpack',
 };
@@ -61,10 +73,12 @@ export const defaultWarehouseFilters: WarehouseFilters = {
 // 旧版手填模板允许填写简称和一条必含词条。勾选时展开成当前可选的完整名称，原记录保留到用户主动覆盖。
 export function templateFilters(template: WarehouseTemplate, options: ReturnType<typeof useItemSearchOptions>): WarehouseFilters {
   if ('filters' in template) {
-    const { search } = template.filters;
+    const { search, scrollSevenFilter } = template.filters;
     return {
       ...defaultWarehouseFilters,
       ...template.filters,
+      // 原下拉框的三个细分条件也按勾选处理，不改写已保存的模板。
+      scrollSevenFilter: ['both', 'owned', 'potential', 'unlock'].includes(scrollSevenFilter) ? 'both' : 'all',
       search: {
         ...defaultItemSearch,
         ...search,
@@ -112,6 +126,7 @@ export function warehouseMatcher(
   const { search, categoryFilter, styleFilter, minRarity, minPlus, starFilter, lockFilter, scrollUnlockFilter } = filters;
   const matches = itemMatcher(search);
   return (item: InventoryItem) => {
+    if (filters.wornOnly && !isWorn(item)) return false;
     if (
       !matchesPart(item, categoryFilter) ||
       !matchesWeaponMark(item, filters.weaponMark) ||
@@ -128,6 +143,7 @@ export function warehouseMatcher(
       if (scrollUnlockFilter === 'unlocked' && !unlocked) return false;
       if (scrollUnlockFilter === 'unrevealed' && unlocked) return false;
     }
+    if (item.kind === 'scroll' && filters.scrollSevenFilter === 'both' && !scrollSevenStatus(item)) return false;
     const visible = isVisible(item);
     if (starFilter !== 'any') {
       const stars = visibleStarCount(item, visible);
@@ -143,7 +159,8 @@ export function describeFilters(filters: WarehouseFilters) {
   const { search, categoryFilter, styleFilter, minRarity, minPlus, starFilter, lockFilter, scrollUnlockFilter, sortBy } = filters;
   const { nameSearch, selectedGraces, selectedEffects, matchAnyEffect, effectStarOnly } = search;
   const parts: string[] = [];
-  if (nameSearch.trim()) parts.push('名称「' + nameSearch.trim() + '」');
+  if (nameSearch.trim()) parts.push('搜索「' + nameSearch.trim() + '」');
+  if (filters.wornOnly) parts.push(wornOnlyLabel);
   if (styleFilter !== 'all') parts.push(styleFilter === 'samurai' ? '武士' : '忍者');
   if (categoryFilter !== 'all') parts.push(partLabels[categoryFilter] ?? categoryFilter);
   if (filters.weaponMark !== 'all') parts.push(filters.weaponMark === 'crucible' ? '地狱武器' : '普通武器');
@@ -162,6 +179,7 @@ export function describeFilters(filters: WarehouseFilters) {
   else if (lockFilter === 'unlocked') parts.push('仅未锁定');
   if (scrollUnlockFilter === 'unlocked') parts.push('仅已解锁');
   else if (scrollUnlockFilter === 'unrevealed') parts.push('仅未解锁');
+  if (filters.scrollSevenFilter === 'both') parts.push(scrollSevenLabel);
   if (!parts.length) parts.push('不限条件');
   const sort = sortOptions.find((o) => o.value === sortBy);
   if (sort) parts.push(sort.label);

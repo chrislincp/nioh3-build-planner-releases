@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "仁王3 · 配装工坊",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "identifier": "com.nioh3.buildplanner",
   "build": {
     "beforeDevCommand": "npm run dev",

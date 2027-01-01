@@ -171,6 +171,12 @@ pub struct InventoryItem {
     /// For Scrolls: raw 32-bit flags word (`u32@+0x18`).
     #[serde(default)]
     pub scroll_raw_flags: Option<u32>,
+    /// Zero-prefix slots are invisible but still participate in the reroll seed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scroll_residuals: Vec<ScrollResidual>,
+    /// Preview only. Post-unlock reroll when a six-affix scroll gains its seventh affix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_seventh_affix_round: Option<u16>,
     /// Raw 32-bit RNG seed (`u32@+0x20`) shared by Scrolls, Soul Cores, and Equipment.
     #[serde(default)]
     pub item_seed: u32,
@@ -1025,7 +1031,18 @@ fn decode_utf16le_z(buf: &[u8]) -> String {
     String::from_utf16_lossy(&units).trim().to_string()
 }
 
-fn parse_effects(plain: &[u8], rec_off: usize, catalog: &GameCatalog) -> (Vec<ItemEffect>, Option<String>, Option<String>, u8, bool) {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScrollResidual {
+    pub slot: u8,
+    pub raw_id: u32,
+    pub roll: u8,
+    pub tail_1: u32,
+}
+
+fn parse_effects(
+    plain: &[u8], rec_off: usize, catalog: &GameCatalog,
+    mut scroll_residuals: Option<&mut Vec<ScrollResidual>>,
+) -> (Vec<ItemEffect>, Option<String>, Option<String>, u8, bool) {
     let mut effects = Vec::with_capacity(7);
     let mut grace_name = None;
     let mut set_name = None;
@@ -1035,10 +1052,22 @@ fn parse_effects(plain: &[u8], rec_off: usize, catalog: &GameCatalog) -> (Vec<It
     for s in 0..7u8 {
         let so = rec_off + 0x34 + (s as usize) * 0x18;
         let eid_u32 = u32_le(plain, so + 0x04);
-        if eid_u32 == 0 || eid_u32 == 0xFFFF_FFFF {
+        let prefix = u16_le(plain, so);
+        if let Some(residuals) = &mut scroll_residuals {
+            if prefix == 0 {
+                // A leftover ID must not relax the old unknown-field write guard.
+                has_unknown |= eid_u32 != 0 && eid_u32 != u32::MAX;
+                let roll = plain[so + 12];
+                let tail_1 = u32_le(plain, so + 20);
+                if eid_u32 != u32::MAX || roll != 0 || tail_1 != 0 {
+                    residuals.push(ScrollResidual { slot: s, raw_id: eid_u32, roll, tail_1 });
+                }
+                continue;
+            }
+        }
+        if eid_u32 == 0 || eid_u32 == u32::MAX {
             continue;
         }
-        let prefix = (u32_le(plain, so) & 0xFFFF) as u16;
         let effect_id = (eid_u32 & 0xFFFF) as u16;
         let raw_value = u32_le(plain, so + 0x08);
         let roll_percent = plain[so + 0x0C];
@@ -1190,8 +1219,10 @@ fn parse_record(
             )
         };
 
-    let (mut effects, grace_name, set_name, star_count, eff_unknown) =
-        parse_effects(plain, off, catalog);
+    let mut scroll_residuals = Vec::new();
+    let (mut effects, grace_name, set_name, star_count, eff_unknown) = parse_effects(
+        plain, off, catalog, (location == ItemLocation::Scrolls).then_some(&mut scroll_residuals),
+    );
     let soul_core = catalog.soul_cores.get(&item_id).filter(|_| kind == ItemKind::SoulCore);
     if let Some(core) = soul_core {
         for effect in &mut effects {
@@ -1314,6 +1345,8 @@ fn parse_record(
         scroll_pity,
         scroll_painted,
         scroll_raw_flags,
+        scroll_residuals,
+        scroll_seventh_affix_round: None,
         item_seed,
         reroll_count,
         item_raw_flags,
@@ -1443,7 +1476,7 @@ fn parse_native_sets(
             } else {
                 None
             };
-            let (effs, grace, set_n, star_count, _) = parse_effects(plain, off, catalog);
+            let (effs, grace, set_n, star_count, _) = parse_effects(plain, off, catalog, None);
             let grace_or_set = grace.or(set_n);
             eq_effs_for_set.push((slot, effs));
             eq_refs.push(NativeSetItemRef {
@@ -1486,7 +1519,7 @@ fn parse_native_sets(
                 .get(&iid)
                 .map(|d| (d.name.clone(), d.category.clone()))
                 .unwrap_or_else(|| (format!("未知魂核 (0x{iid:04X})"), "魂核".to_string()));
-            let (_, _, _, star_count, _) = parse_effects(plain, off, catalog);
+            let (_, _, _, star_count, _) = parse_effects(plain, off, catalog, None);
             sc_refs.push(NativeSetItemRef {
                 set_slot: slot,
                 slot_label: format!("阴阳箱槽 {}", slot + 1),
@@ -1826,6 +1859,66 @@ pub fn parse_user_save(
 #[cfg(test)]
 mod character_tests {
     use super::*;
+
+    #[test]
+    fn stale_scroll_groups_use_effect_ids_for_candidate_exclusions() {
+        // Reduced inputs from Nioh3-Scroll-Generator's public case 627.
+        let mut bytes = [0u8; SCROLL_STRIDE];
+        bytes[..2].copy_from_slice(&0xe604u16.to_le_bytes());
+        bytes[6] = 180;
+        bytes[15] = 1;
+        bytes[27] = 15;
+        bytes[32..36].copy_from_slice(&0x0f4fc7efu32.to_le_bytes());
+        bytes[48] = 4;
+        let slots: [(u16, u32, u8, u8, u8); 7] = [
+            (60613, 46611, 87, 77, 4),
+            (14097, 57328, 87, 13, 4),
+            (19584, 17991, 100, 3, 0),
+            (48731, 59987, 100, 17, 0),
+            (43347, 15994, 100, 23, 0),
+            (0, 52840, 0, 12, 2),
+            (0, u32::MAX, 0, 0, 0),
+        ];
+        for (i, (prefix, id, roll, category, flags)) in slots.into_iter().enumerate() {
+            let start = 0x34 + i * 24;
+            bytes[start..start + 2].copy_from_slice(&prefix.to_le_bytes());
+            bytes[start + 4..start + 8].copy_from_slice(&id.to_le_bytes());
+            bytes[start + 12..start + 15].copy_from_slice(&[roll, category, flags]);
+        }
+        let catalog = GameCatalog::load_embedded_default().unwrap();
+        let rules = crate::scroll_sim::ScrollRules::load_embedded_default().unwrap();
+        let item = parse_record(&bytes, 0, SCROLL_STRIDE, ItemLocation::Scrolls, 0, &catalog).unwrap();
+        assert_eq!(item.affix_slot_count, 5);
+        let sim = crate::scroll_sim::ScrollSimState::from_inventory_item(&item).unwrap();
+        assert_eq!(sim, crate::scroll_sim::ScrollSimState::from_raw_record(&bytes).unwrap());
+        let pred = crate::scroll_sim::predict_round(&rules, &sim).unwrap();
+        let ids: Vec<_> = pred.candidates.iter().map(|c| c.effect_id).collect();
+        assert_eq!(ids, [20781, 52762, 27627, 16193]);
+    }
+
+    #[test]
+    fn scroll_empty_prefix_is_not_an_affix_but_preserves_its_roll_inputs() {
+        let catalog = GameCatalog::load_embedded_default().unwrap();
+        let mut bytes = [0u8; SCROLL_STRIDE];
+        bytes[..2].copy_from_slice(&0xd523u16.to_le_bytes());
+        for i in 0..7 {
+            let start = 0x34 + i * 24;
+            if i < 5 {
+                bytes[start..start + 2].copy_from_slice(&0x35beu16.to_le_bytes());
+            }
+            bytes[start + 4..start + 8].copy_from_slice(&0x6deau32.to_le_bytes());
+            bytes[start + 12] = 93;
+            bytes[start + 20] = 1;
+        }
+        let item = parse_record(&bytes, 0, SCROLL_STRIDE, ItemLocation::Scrolls, 0, &catalog).unwrap();
+        assert_eq!(item.affix_slot_count, 5);
+        assert_eq!(item.scroll_residuals.len(), 2);
+        assert!(item.has_unknown_fields);
+        let sim = crate::scroll_sim::ScrollSimState::from_inventory_item(&item).unwrap();
+        assert_eq!(sim.occupied_count(), 5);
+        assert_eq!((sim.slots[5].raw_id, sim.slots[5].roll, sim.slots[5].tail_1), (0x6dea, 93, 1));
+        assert_eq!(parse_effects(&bytes, 0, &catalog, None).0.len(), 7);
+    }
 
     #[test]
     fn native_references_follow_identity_not_reused_indices() {
