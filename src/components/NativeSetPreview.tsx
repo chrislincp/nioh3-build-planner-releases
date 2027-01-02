@@ -95,10 +95,13 @@ export function NativeSetPreview({
               {nativeSet.attributes && ` · Lv.${computeCharacterLevel(defaultAttributes(nativeSet.attributes))}`}
               {nativeSet.shortcuts && ` · 快捷键 ${nativeSet.shortcuts.flat().filter(Boolean).length}/16`}
             </span>
-            {(!nativeSet.attributes || !nativeSet.shortcuts) && (
+            {(nativeSet.write_issue || !nativeSet.attributes || !nativeSet.shortcuts) && (
               <div className="page-desc">
-                {!nativeSet.attributes && '未能确认原方案加点，复制时使用初始值。'}
-                {!nativeSet.shortcuts && '未能确认原方案快捷键，复制时留空。'}
+                {nativeSet.write_issue === 'references' && '物品引用无法核对，原槽位只读。复制后请检查装备和魂核。'}
+                {nativeSet.write_issue === 'attributes' && (nativeWritable ? '加点无法核对，原槽位仅可重命名。' : '加点无法核对。')}
+                {!nativeSet.attributes && '复制时加点使用初始值。'}
+                {!nativeSet.shortcuts && '快捷键无法核对，复制时留空。'}
+                {nativeSet.write_issue && <div>请在游戏中重新保存这套战斗准备，再刷新存档。</div>}
               </div>
             )}
           </div>
@@ -111,13 +114,13 @@ export function NativeSetPreview({
             >
               <Copy size={12} /> 复制为可编辑方案
             </Button>
-            <Button size="sm" disabled={!nativeWritable || reserved} onClick={onRename}>
+            <Button size="sm" disabled={!nativeWritable || reserved || nativeSet.write_issue === 'references'} onClick={onRename}>
               重命名
             </Button>
             <Button
               size="sm"
               variant={markedDelete ? 'secondary' : 'danger-soft'}
-              disabled={!nativeWritable || edited}
+              disabled={!nativeWritable || edited || !!nativeSet.write_issue}
               onClick={() => onToggleDelete(nativeSet.index)}
             >
               {markedDelete ? (

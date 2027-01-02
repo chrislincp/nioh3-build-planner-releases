@@ -16,6 +16,107 @@ fn steam_build_is_specific_to_nioh3() {
     assert_eq!(manifest_build(&acf.replace("27435997", "27649325")), Some("27649325"));
 }
 
+#[test]
+fn isolated_native_slots_write_and_rollback_on_synthetic_copy() {
+    use nioh3_core::{
+        checksum::patch_user_checksum,
+        crypto::{decrypt_user_save, encrypt_user_save},
+        fixtures::{build_synthetic_encrypted_save, synthetic_catalog},
+        native_sets::NativeSlotIssue,
+        parser::SET_STRIDE,
+    };
+
+    let catalog = synthetic_catalog();
+    let mut plain = decrypt_user_save(&build_synthetic_encrypted_save()).unwrap();
+    let header = 0x7abea8 - 0x2ef0 - 12;
+    let start = header + 57 + 12;
+    let slot = |i: usize| start + i * SET_STRIDE..start + (i + 1) * SET_STRIDE;
+    let name = |i| slot(i).start + 0x2ef0;
+    plain.copy_within(header..header + 12 + 20 * SET_STRIDE, header + 57);
+    plain[header..header + 57].fill(0);
+    plain[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
+    for (offset, tag) in [(0x3ddfddusize, 0x607e11ffu32), (0x3ddfdd + 40, 0x614d187e)] {
+        for (i, x) in [tag, 32, 7, 6, 5, 5, 5, 5, 5, 5].iter().enumerate() {
+            plain[offset + 4 * i..offset + 4 * i + 4].copy_from_slice(&x.to_le_bytes());
+        }
+    }
+    // Leave only a name-only vacancy and an unknown inactive record.
+    for i in 1..18 {
+        plain.copy_within(slot(0), slot(i).start);
+    }
+    plain[name(1) + 0x1ed0] = 99;
+    plain[name(18)..name(18) + 2].copy_from_slice(&('旧' as u16).to_le_bytes());
+    plain[slot(19).end - 1] = 77;
+    patch_user_checksum(&mut plain).unwrap();
+    let raw = encrypt_user_save(&plain).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("SAVEDATA.BIN");
+    fs::write(&path, &raw).unwrap();
+    let snap = parse_user_save(&raw, "simulation", &catalog).unwrap();
+    assert_eq!(snap.native_sets.len(), 18);
+    assert_eq!(snap.native_empty_slots, [18]);
+    assert_eq!(snap.native_sets[1].write_issue, Some(NativeSlotIssue::Attributes));
+    assert!(snap.capabilities.write_lock_enabled && snap.capabilities.native_set_write_enabled);
+    let scope = save_scope_key(&path);
+    let state = AppState {
+        test_build: Some("27649325"),
+        current_save_path: Mutex::new(Some(path.clone())),
+        current_scope: Mutex::new(Some(scope.clone())),
+        catalog: Mutex::new(Some(CachedCatalog { build: Some("27649325".into()), data: catalog.clone() })),
+        snapshot: Mutex::new(Some(snap.clone())),
+        ..Default::default()
+    };
+    let loadout = Box::new(NativeLoadout {
+        samurai: Default::default(),
+        ninja: Default::default(),
+        soul_cores: Default::default(),
+        attributes: [6, 5, 5, 5, 5, 5, 5],
+        shortcuts: Default::default(),
+        samurai_guardian_spirit_id: None,
+        ninja_guardian_spirit_id: None,
+    });
+    let create = |index, base_index| NativeEdit {
+        index, name: "新增".into(),
+        change: NativeChange::Create { base_index, loadout: loadout.clone() },
+    };
+    let overwrite = |index| NativeEdit {
+        index, name: "覆盖".into(),
+        change: NativeChange::Overwrite { loadout: loadout.clone() },
+    };
+    let rename = NativeEdit { index: 1, name: "只改名".into(), change: NativeChange::Rename };
+    let submit = |edits: Vec<NativeEdit>, deletes: Vec<usize>| {
+        let request = serde_json::from_value(serde_json::json!({
+            "save_scope": scope, "expected_fingerprint_sha256": snap.fingerprint_sha256,
+            "lock_ops": [], "transfer_ops": [],
+            "native_edits": edits, "delete_native_set_indices": deletes,
+        })).unwrap();
+        write_staged_edits(request, &state)
+    };
+    for bad in [create(19, 0), create(18, 1), overwrite(1)] {
+        assert!(submit(vec![overwrite(2), bad], vec![]).is_err());
+    }
+    assert!(submit(vec![create(1, 0)], vec![1]).is_err());
+    assert!(list_backups(&backup_dir(&scope)).is_empty());
+    assert!(fs::read(&path).unwrap() == raw);
+    let written = submit(vec![overwrite(0), rename, create(18, 0)], vec![2]).unwrap();
+    assert_eq!(written.backups.len(), 1);
+    assert!(submit(vec![overwrite(0)], vec![]).unwrap_err().contains("已变化"));
+    let bytes = fs::read(&path).unwrap();
+    let after = decrypt_user_save(&bytes).unwrap();
+    let fresh = parse_user_save(&bytes, "restart", &catalog).unwrap();
+    assert!(fresh.checksum_valid && fresh.capabilities.write_lock_enabled);
+    assert_eq!(fresh.native_empty_slots, [2]);
+    assert_eq!(fresh.native_sets[0].name, "覆盖");
+    assert_eq!(fresh.native_sets[1].name, "只改名");
+    assert_eq!(fresh.native_sets[1].write_issue, Some(NativeSlotIssue::Attributes));
+    assert_eq!(fresh.native_sets.last().unwrap().name, "新增");
+    for range in [slot(1).start..name(1), name(1) + 64..slot(1).end, slot(3).start..slot(17).end, slot(19)] {
+        assert!(plain[range.clone()] == after[range]);
+    }
+    restore_save_backup(written.backup_created.id, &scope, &fresh.fingerprint_sha256, &state).unwrap();
+    assert!(fs::read(&path).unwrap() == raw);
+}
+
 // The supplied file is read only. All operations below target a newly created temporary copy.
 #[test]
 #[ignore = "requires NIOH3_TEST_COPY with a known-layout save and at least one battle preparation"]

@@ -239,6 +239,8 @@ pub struct ActiveSetCount {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NativeEquipmentSet {
+    #[serde(default)]
+    pub write_issue: Option<crate::native_sets::NativeSlotIssue>,
     pub index: usize,
     pub name: String,
     pub file_offset: usize,
@@ -864,12 +866,82 @@ fn score_array_anchor(plain: &[u8], start: usize, stride: usize, probe_slots: us
     hits
 }
 
-// Vacant slots may retain effect data. Check the identity fields and the
-// game's empty-record sentinels rather than treating any zero ID as writable.
-fn vacant_record(record: &[u8]) -> bool {
-    record[..STOREHOUSE_STRIDE].iter().all(|&b| b == 0)
-        || (record[..15] == [0; 15] && record[15] == 0x40 && record[0x18] == 2
-            && record[0x1c..0x28] == [0; 12] && record[0x28..=0x30] == [0xff; 9])
+/// Canonical empty `0xE8` item slot template verified byte-for-byte from live Nioh 3 A2->A3 transfer.
+pub(crate) fn build_empty_item_record_e8() -> [u8; STOREHOUSE_STRIDE] {
+    let mut rec = [0u8; STOREHOUSE_STRIDE];
+    rec[0x0F] = 0x40;
+    rec[0x18] = 0x02;
+    for b in &mut rec[0x28..=0x30] {
+        *b = 0xFF;
+    }
+    for i in 0..7 {
+        let eid_off = 0x38 + i * 0x18;
+        rec[eid_off..eid_off + 4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+    rec
+}
+
+pub(crate) fn build_empty_bag_record_f0() -> [u8; BAG_STRIDE] {
+    let mut rec = [0u8; BAG_STRIDE];
+    rec[..STOREHOUSE_STRIDE].copy_from_slice(&build_empty_item_record_e8());
+    rec[0xE8] = 0x11;
+    rec[0xEC] = 0x11;
+    rec
+}
+
+// Allocation priority, then physical slot order within each class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Vacancy {
+    Standard,
+    Tagged,
+    Residual,
+}
+
+// Empty identity used in equipment positions as well as bag/storehouse slots.
+// Values left in the effect area do not constitute a live item reference.
+pub(crate) fn has_empty_item_marker(record: &[u8]) -> bool {
+    record[..15] == [0; 15] && record[15] == 0x40 && record[0x18] == 2
+        && record[0x1c..0x28] == [0; 12] && record[0x28..=0x30] == [0xff; 9]
+}
+
+pub(crate) fn transfer_vacancy(record: &[u8]) -> Option<Vacancy> {
+    if !matches!(record.len(), BAG_STRIDE | STOREHOUSE_STRIDE) || u16_le(record, 0) != 0 {
+        return None;
+    }
+    let mut template = build_empty_bag_record_f0();
+    if record == &template[..record.len()] || record.iter().all(|&b| b == 0) {
+        return Some(Vacancy::Standard);
+    }
+
+    // Preserve the legacy empty markers, including stale effect data.
+    if record[..STOREHOUSE_STRIDE].iter().all(|&b| b == 0)
+        || has_empty_item_marker(record)
+    {
+        return Some(Vacancy::Tagged);
+    }
+
+    // Accept only the observed variants. Never combine a backpack marker
+    // with a cleared flag or let residual bytes replace an effect ID.
+    match (record[0x0E], record[0x18]) {
+        (1 | 3, 2) if record.len() == BAG_STRIDE => template[0x0E] = record[0x0E],
+        (0, 0) => {
+            template[0x18] = 0;
+            let offsets: &[usize] = if record.len() == BAG_STRIDE {
+                &[0x0E]
+            } else {
+                &[0x02, 0x0E, 0x12]
+            };
+            for i in 0..7 {
+                let effect = 0x34 + i * 0x18;
+                for &offset in offsets {
+                    let pos = effect + offset;
+                    template[pos..pos + 2].copy_from_slice(&record[pos..pos + 2]);
+                }
+            }
+        }
+        _ => return None,
+    }
+    (record == &template[..record.len()]).then_some(Vacancy::Residual)
 }
 
 const BAG_HEADER: [u8; 12] = [0xdd, 0x61, 0x8a, 0x93, 0xc4, 0x27, 9, 0, 0xc0, 0x27, 9, 0];
@@ -882,7 +954,9 @@ fn transfer_layout_valid(plain: &[u8]) -> bool {
         && [(sh, STOREHOUSE_SLOTS, STOREHOUSE_STRIDE), (V302_BAG_HINT, BAG_SLOTS, BAG_STRIDE)]
             .into_iter().all(|(base, n, stride)| {
                 plain[base..base + n * stride].chunks_exact(stride)
-                    .all(|record| u16_le(record, 0) != 0 || vacant_record(record))
+                    .all(|record| {
+                        u16_le(record, 0) != 0 || transfer_vacancy(record).is_some()
+                    })
             })
 }
 
@@ -1418,6 +1492,20 @@ fn compute_active_sets(
     out
 }
 
+// Slots 10 and 22 are the two scrolls. In a scroll, +0x04 is part of
+// the origin account ID. Only ordinary gear and cores have a count here.
+pub(crate) fn native_item_header_valid(record: &[u8], slot: usize, catalog: &GameCatalog) -> bool {
+    let id = u16_le(record, 0);
+    if matches!(id, 0 | u16::MAX) || record[0x30] > 5 {
+        return false;
+    }
+    let scroll = catalog.items.get(&id).is_some_and(|item| item.kind == ItemKind::Scroll);
+    if matches!(slot, 10 | 22) {
+        return scroll;
+    }
+    !scroll && u16_le(record, 4) == 1
+}
+
 fn parse_native_sets(
     plain: &[u8],
     sets_base: usize,
@@ -1441,7 +1529,7 @@ fn parse_native_sets(
         for slot in 0..23usize {
             let off = eq_base + slot * STOREHOUSE_STRIDE;
             let iid = u16_le(plain, off);
-            if iid == 0 || u16_le(plain, off + 4) != 1 || plain[off + 0x30] > 5 {
+            if !native_item_header_valid(&plain[off..], slot, catalog) {
                 continue;
             }
             let (slot_label, style) = set_slot_meta(slot);
@@ -1505,7 +1593,7 @@ fn parse_native_sets(
         for slot in 0..8usize {
             let off = sc_base + slot * STOREHOUSE_STRIDE;
             let iid = u16_le(plain, off);
-            if iid == 0 || u16_le(plain, off + 4) != 1 || plain[off + 0x30] > 5 {
+            if !native_item_header_valid(&plain[off..], slot, catalog) {
                 continue;
             }
             let inv_index = u32_le(plain, off + 0x1C);
@@ -1572,6 +1660,7 @@ fn parse_native_sets(
             })
             .unwrap_or((None, None));
         sets.push(NativeEquipmentSet {
+            write_issue: None,
             index: idx,
             name: display_name,
             file_offset: name_off,
@@ -1712,6 +1801,15 @@ pub fn parse_user_save(
         Some(base) => parse_native_sets(&plain, base, catalog, verified_v302 && first_name == Some(base)),
         None => Vec::new(),
     };
+    let slots = table.map(|t| t.inspect(&plain, &native_sets, catalog));
+    if let (Some(table), Some(slots)) = (table, &slots) {
+        native_sets.retain_mut(|set| {
+            set.write_issue = slots.issues[set.index];
+            // Don't display inactive names as saved sets. Keep suspect references
+            // visible and protected, even if their occupied flag is inconsistent.
+            set.write_issue.is_some() || !table.inactive(&plain, set.index)
+        });
+    }
     resolve_native_references(&mut native_sets, &mut items);
     let onmyo_seats = match anchors.onmyo_box_offset {
         Some(base) => parse_onmyo_box_seats(&plain, base),
@@ -1783,10 +1881,7 @@ pub fn parse_user_save(
                 || (plain[off + 0xE8] <= 0x11 && plain[off + 0xEC] <= 0x11))
     });
     let inventory_valid = inventory_error.is_none() && record_headers_valid;
-    let checked_slots = table.and_then(|t| t.checked_slots(&plain, &native_sets));
-    let can_write_lock = inventory_valid
-        && (first_name == Some(V302_SETS_HINT)
-            || table.is_some_and(|t| t.references_valid(&plain, &native_sets)));
+    let can_write_lock = inventory_valid && slots.as_ref().is_some_and(|s| s.references_valid());
     let transfer_enabled = inventory_valid && anchors.storehouse_offset == Some(V302_STOREHOUSE_HINT)
         && transfer_layout_valid(&plain);
     // A signature scan alone is insufficient. Check the tagged arrays at the
@@ -1798,7 +1893,7 @@ pub fn parse_user_save(
     let scroll_layout_valid = cs.valid && anchors.scrolls_offset
         .is_some_and(|off| plain[off - 12..off] == SCROLL_HEADER);
     let native_writable = inventory_valid && verified_v302 && anchors.scrolls_offset == Some(V302_SCROLL_HINT)
-        && scroll_layout_valid && checked_slots.is_some();
+        && scroll_layout_valid && slots.is_some();
 
     let stats = SnapshotStats {
         total_items: items.len(),
@@ -1817,7 +1912,7 @@ pub fn parse_user_save(
     let (temper_context, soul_permissions_valid, smith_permissions_valid) = read_temper_context(&plain)
         .map(|(ctx, soul, smith)| (Some(ctx), soul, smith)).unwrap_or_default();
     Ok(SaveSnapshot {
-        native_empty_slots: if native_writable { checked_slots.unwrap_or_default() } else { vec![] },
+        native_empty_slots: slots.filter(|_| native_writable).map(|s| s.empty).unwrap_or_default(),
         source_label: source_label.into(),
         fingerprint_sha256,
         checksum_valid: cs.valid,
@@ -1837,7 +1932,7 @@ pub fn parse_user_save(
         catalog_source: catalog.source.clone(),
         anchors,
         capabilities: SnapshotCapabilities {
-            read_only: !can_write_lock && !transfer_enabled,
+            read_only: !can_write_lock && !transfer_enabled && !native_writable,
             inventory_error: inventory_error.map(str::to_owned),
             relocated_inventory_valid,
             transfer_enabled,
@@ -2159,6 +2254,121 @@ mod compatibility_tests {
     };
 
     #[test]
+    fn transfer_vacancies_require_recognized_markers_and_empty_identity() {
+        let mut slot = build_empty_bag_record_f0();
+        for marker in 0..=u8::MAX {
+            slot[0x0E] = marker;
+            let expected = match marker {
+                0 => Some(Vacancy::Standard),
+                1 | 3 => Some(Vacancy::Residual),
+                _ => None,
+            };
+            assert_eq!(transfer_vacancy(&slot), expected);
+            if marker != 0 {
+                assert_eq!(transfer_vacancy(&slot[..STOREHOUSE_STRIDE]), None);
+            }
+        }
+        for marker in [1, 3] {
+            slot[0x0E] = marker;
+            for offset in 0..BAG_STRIDE {
+                if offset != 0x0E {
+                    slot[offset] ^= 1;
+                    assert_eq!(transfer_vacancy(&slot), None, "offset {offset:#x}");
+                    slot[offset] ^= 1;
+                }
+            }
+        }
+        for len in [STOREHOUSE_STRIDE, BAG_STRIDE] {
+            let mut cleared = build_empty_bag_record_f0()[..len].to_vec();
+            cleared[0x18] = 0;
+            assert_eq!(transfer_vacancy(&cleared), Some(Vacancy::Residual));
+            for offset in 0..len {
+                cleared[offset] ^= 1;
+                let metadata = (0x34..0xDC).contains(&offset) && match (offset - 0x34) % 24 {
+                    14 | 15 => true,
+                    2 | 3 | 18 | 19 => len == STOREHOUSE_STRIDE,
+                    _ => false,
+                };
+                assert_eq!(transfer_vacancy(&cleared), metadata.then_some(Vacancy::Residual),
+                    "len={len} offset={offset:#x}");
+                cleared[offset] ^= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn native_scroll_header_ignores_every_origin_word_only_in_scroll_positions() {
+        let catalog = synthetic_catalog();
+        let mut record = [0u8; STOREHOUSE_STRIDE];
+        record[..2].copy_from_slice(&0xe604u16.to_le_bytes());
+        for word in 0..=u16::MAX {
+            record[4..6].copy_from_slice(&word.to_le_bytes());
+            for slot in [10, 22] {
+                assert!(native_item_header_valid(&record, slot, &catalog), "{word:#06x}");
+            }
+            assert!(!native_item_header_valid(&record, 0, &catalog));
+        }
+        for id in [0x8fbau16, 0xf4f8, 0xbeef] {
+            record[..2].copy_from_slice(&id.to_le_bytes());
+            for word in [0u16, 1, 2, u16::MAX] {
+                record[4..6].copy_from_slice(&word.to_le_bytes());
+                assert!(!native_item_header_valid(&record, 10, &catalog));
+                assert!(!native_item_header_valid(&record, 22, &catalog));
+                assert_eq!(native_item_header_valid(&record, 0, &catalog), word == 1);
+            }
+        }
+    }
+
+    #[test]
+    fn native_scroll_origin_does_not_affect_reference_validation() {
+        let catalog = synthetic_catalog();
+        let mut plain = decrypt_user_save(&build_synthetic_encrypted_save()).unwrap();
+        let gear = V302_SETS_HINT + SET_NAME_TO_EQ_OFFSET;
+        let samurai = gear + 10 * STOREHOUSE_STRIDE;
+        let ninja = gear + 22 * STOREHOUSE_STRIDE;
+        let core = gear + SET_EQ_TO_SC_OFFSET;
+        let table = crate::native_sets::locate_table(&plain).unwrap();
+        let check = |plain: &[u8]| {
+            let sets = parse_native_sets(plain, table.first_name(), &catalog, true);
+            table.inspect(plain, &sets, &catalog).references_valid()
+        };
+        let scroll = V302_SCROLL_HINT;
+        plain[scroll + 2..scroll + 6].fill(0);
+        plain.copy_within(scroll..scroll + SCROLL_STRIDE, samurai);
+        plain[ninja..ninja + STOREHOUSE_STRIDE].copy_from_slice(&build_empty_item_record_e8());
+        plain[ninja + 0xc6] = 1; // old effect value in the empty position
+        patch_user_checksum(&mut plain).unwrap();
+        let snap = parse_user_save(&plain, "scroll", &catalog).unwrap();
+        assert!(snap.capabilities.write_lock_enabled && snap.capabilities.native_set_write_enabled);
+        let set = &snap.native_sets[0];
+        assert_eq!(set.write_issue, None);
+        let reference = set.items.iter().find(|r| r.set_slot == 10).unwrap();
+        assert_eq!(reference.present_in, Some(ItemLocation::Scrolls));
+        assert_eq!(reference.resolved_inv_index, Some(0x3001));
+        assert!(!set.items.iter().any(|r| r.set_slot == 22));
+        for (off, value) in [(gear + 4, 0), (core + 4, 0), (samurai + 0x30, 6), (ninja + 0x1c, 1)] {
+            let old = plain[off];
+            plain[off] = value;
+            assert!(!check(&plain), "offset {off:x}");
+            plain[off] = old;
+        }
+        plain.copy_within(scroll..scroll + SCROLL_STRIDE, ninja);
+        for word in [0u16, 1, 2, 0x0100, 0xabcd, u16::MAX] {
+            plain[samurai + 4..samurai + 6].copy_from_slice(&word.to_le_bytes());
+            plain[ninja + 4..ninja + 6].copy_from_slice(&word.to_le_bytes());
+            assert!(check(&plain));
+        }
+        plain[ninja + 0x28..ninja + 0x2c].fill(0);
+        assert!(!check(&plain));
+        plain.copy_within(scroll..scroll + SCROLL_STRIDE, ninja);
+        plain[ninja..ninja + 2].copy_from_slice(&0x8fbau16.to_le_bytes());
+        assert!(!check(&plain)); // wrong item type in a scroll position
+        plain.copy_within(scroll..scroll + SCROLL_STRIDE, gear);
+        plain[ninja..ninja + STOREHOUSE_STRIDE].fill(0);
+        assert!(!check(&plain)); // scroll in a weapon position
+    }
+
+    #[test]
     fn shifted_table_requires_unique_header_and_valid_slots() {
         let mut plain = decrypt_user_save(&build_synthetic_encrypted_save()).unwrap();
         let start = V302_SETS_HINT - 0x2ef0 - 12;
@@ -2186,13 +2396,13 @@ mod compatibility_tests {
         let table = crate::native_sets::locate_table(&plain).unwrap();
         assert!(crate::native_sets::locate_table(&plain[..end + 56]).is_none());
         let gear = V302_SETS_HINT + 57 + SET_NAME_TO_EQ_OFFSET;
-        for offset in [start + 57 + 12, end + 56, gear + 4] {
-            // Bad occupied flag, nonempty tail, or malformed item record must still reject native writes.
+        for offset in [start + 57 + 12, gear + 4] {
+            // An inconsistent occupied flag or item record must quarantine this slot.
             plain[offset] ^= 1;
             let mut resolved =
                 parse_native_sets(&plain, table.first_name(), &synthetic_catalog(), true);
             resolve_native_references(&mut resolved, &mut snap.items.clone());
-            assert!(table.checked_slots(&plain, &resolved).is_none());
+            assert!(!table.inspect(&plain, &resolved, &synthetic_catalog()).references_valid());
             plain[offset] ^= 1;
         }
         // A sold/disassembled item inside an existing shifted Battle Prep (`missing_count > 0`)
@@ -2211,7 +2421,8 @@ mod compatibility_tests {
         patch_user_checksum(&mut plain).unwrap();
         let dirty_empty = parse_user_save(&plain, "copy", &synthetic_catalog()).unwrap();
         assert!(dirty_empty.capabilities.write_lock_enabled);
-        assert!(!dirty_empty.capabilities.native_set_write_enabled);
+        assert!(dirty_empty.capabilities.native_set_write_enabled);
+        assert_eq!(dirty_empty.native_empty_slots, (1..19).collect::<Vec<_>>());
         plain[end + 56] ^= 1;
         plain.copy_within(start + 57..start + 69, start);
         assert_eq!(crate::native_sets::locate_table(&plain), None);

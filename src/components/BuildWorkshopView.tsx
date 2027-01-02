@@ -1292,6 +1292,8 @@ export function BuildWorkshopView({
                             <Badge tone="danger">
                               待删除
                             </Badge>
+                          ) : ns.write_issue ? (
+                            <Badge tone="danger">{nativeWritable && ns.write_issue === 'attributes' ? '仅改名' : '只读'}</Badge>
                           ) : ns.missing_count > 0 ? (
                             <Badge tone="danger">
                               缺 {ns.missing_count}
@@ -1302,13 +1304,11 @@ export function BuildWorkshopView({
                             variant={markedDel ? 'ghost' : 'danger-ghost'}
                             iconOnly
                             aria-label={markedDel ? '撤销删除此战斗准备' : '暂存删除此游戏原生战斗准备'}
-                            disabled={!nativeWritable || edited.has(ns.index)}
+                            disabled={!nativeWritable || edited.has(ns.index) || !!ns.write_issue}
                             title={
-                              markedDel && edited.has(ns.index)
-                                ? '请先撤销该槽位的新增方案'
-                                : markedDel
-                                  ? '撤销删除此战斗准备'
-                                  : '暂存删除此游戏原生战斗准备'
+                              ns.write_issue ? '无法核对这套战斗准备，不能删除'
+                                : markedDel && edited.has(ns.index) ? '请先撤销该槽位的新增方案'
+                                : markedDel ? '撤销删除此战斗准备' : '暂存删除此游戏原生战斗准备'
                             }
                             onClick={() => onToggleDeleteNativeSet(ns.index)}
                           >

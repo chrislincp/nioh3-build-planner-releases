@@ -136,6 +136,7 @@ export interface ActiveSetCount {
 }
 
 export interface NativeEquipmentSet {
+  write_issue?: 'attributes' | 'references' | null;
   index: number;
   name: string;
   file_offset: number;

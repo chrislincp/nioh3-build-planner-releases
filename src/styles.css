@@ -560,6 +560,10 @@ main.stage-main {
   line-height: 1.5;
 }
 
+.native-set-summary {
+  max-height: none;
+}
+
 .template-summary div {
   color: var(--muted);
 }

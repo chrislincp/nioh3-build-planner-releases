@@ -14,7 +14,8 @@ use crate::checksum::{patch_user_checksum, verify_user_checksum, ChecksumError, 
 use crate::crypto::{decrypt_user_save, encrypt_user_save, CryptoError, USER_SAVE_SIZE};
 use crate::lfmb::{GameCatalog, ItemKind};
 use crate::parser::{
-    parse_user_save, ItemLocation, ParseError, BAG_SLOTS, BAG_STRIDE,
+    build_empty_bag_record_f0, build_empty_item_record_e8, parse_user_save, transfer_vacancy,
+    ItemLocation, ParseError, BAG_SLOTS, BAG_STRIDE,
     STOREHOUSE_SLOTS, STOREHOUSE_STRIDE,
 };
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,8 @@ pub enum PatchError {
         requested: usize,
         overflow: usize,
     },
+    #[error("{0}可安全写入的空位不足，请减少转移数量")]
+    InsufficientWritableSlots(&'static str),
     #[error("存档结构与已验证版本不匹配，只允许读取")]
     UnsupportedLayout,
     #[error("物品含未识别字段，不能用于本次写入：{0}")]
@@ -166,27 +169,31 @@ pub struct StagedSaveOutput {
     pub total_changed_plaintext_bytes: usize,
 }
 
-/// Canonical empty `0xE8` item slot template verified byte-for-byte from live Nioh 3 A2->A3 transfer.
-fn build_empty_item_record_e8() -> [u8; STOREHOUSE_STRIDE] {
-    let mut rec = [0u8; STOREHOUSE_STRIDE];
-    rec[0x0F] = 0x40;
-    rec[0x18] = 0x02;
-    for b in &mut rec[0x28..=0x30] {
-        *b = 0xFF;
+// Use clean slots first, then previously supported tagged slots, then known residuals.
+fn transfer_destinations(
+    plain: &[u8],
+    bag_base: usize,
+    sh_base: usize,
+    direction: TransferDirection,
+    count: usize,
+) -> Result<Vec<usize>, PatchError> {
+    let (base, slots, stride, label) = match direction {
+        TransferDirection::ToBackpack => (bag_base, BAG_SLOTS, BAG_STRIDE, "背包"),
+        TransferDirection::ToStorehouse => (sh_base, STOREHOUSE_SLOTS, STOREHOUSE_STRIDE, "仓库"),
+    };
+    if count == 0 {
+        return Ok(Vec::new());
     }
-    for i in 0..7 {
-        let eid_off = 0x38 + i * 0x18;
-        rec[eid_off..eid_off + 4].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF]);
+    let mut vacancies: Vec<_> = plain[base..base + slots * stride]
+        .chunks_exact(stride)
+        .enumerate()
+        .filter_map(|(index, record)| transfer_vacancy(record).map(|kind| (kind, index)))
+        .collect();
+    if vacancies.len() < count {
+        return Err(PatchError::InsufficientWritableSlots(label));
     }
-    rec
-}
-
-fn build_empty_bag_record_f0() -> [u8; BAG_STRIDE] {
-    let mut rec = [0u8; BAG_STRIDE];
-    rec[..STOREHOUSE_STRIDE].copy_from_slice(&build_empty_item_record_e8());
-    rec[0xE8] = 0x11;
-    rec[0xEC] = 0x11;
-    rec
+    vacancies.sort_unstable();
+    Ok(vacancies.into_iter().take(count).map(|(_, index)| index).collect())
 }
 
 /// Transfer selected equipment items between Backpack (`0xF0`) and Storehouse (`0xE8`)
@@ -311,59 +318,7 @@ pub fn apply_transfer_patches(
         }
     }
 
-    // Collect lowest free slots in destination array (matches Nioh 3's own slot allocator)
-    let mut free_dst_slots: Vec<usize> = Vec::with_capacity(req_count);
-    match direction {
-        TransferDirection::ToStorehouse => {
-            for slot in 0..STOREHOUSE_SLOTS {
-                let off = sh_base + slot * STOREHOUSE_STRIDE;
-                if off + STOREHOUSE_STRIDE > USER_SAVE_SIZE {
-                    break;
-                }
-                let iid = u16::from_le_bytes(original_plain[off..off + 2].try_into().unwrap());
-                if iid == 0 {
-                    free_dst_slots.push(slot);
-                    if free_dst_slots.len() == req_count {
-                        break;
-                    }
-                }
-            }
-            if free_dst_slots.len() < req_count {
-                return Err(PatchError::CapacityExceeded {
-                    target_label: "仓库".to_string(),
-                    current: STOREHOUSE_CAPACITY_LIMIT - free_dst_slots.len(),
-                    limit: STOREHOUSE_CAPACITY_LIMIT,
-                    requested: req_count,
-                    overflow: req_count - free_dst_slots.len(),
-                });
-            }
-        }
-        TransferDirection::ToBackpack => {
-            for slot in 0..BAG_SLOTS {
-                let off = bag_base + slot * BAG_STRIDE;
-                if off + BAG_STRIDE > USER_SAVE_SIZE {
-                    break;
-                }
-                let iid = u16::from_le_bytes(original_plain[off..off + 2].try_into().unwrap());
-                if iid == 0 {
-                    free_dst_slots.push(slot);
-                    if free_dst_slots.len() == req_count {
-                        break;
-                    }
-                }
-            }
-            if free_dst_slots.len() < req_count {
-                return Err(PatchError::CapacityExceeded {
-                    target_label: "背包".to_string(),
-                    current: BAG_SLOTS - free_dst_slots.len(),
-                    limit: BACKPACK_CAPACITY_LIMIT,
-                    requested: req_count,
-                    overflow: req_count - free_dst_slots.len(),
-                });
-            }
-        }
-    }
-
+    let free_dst_slots = transfer_destinations(&original_plain, bag_base, sh_base, direction, req_count)?;
     let mut patched_plain = original_plain.clone();
     let empty_e8 = build_empty_item_record_e8();
     let empty_f0 = build_empty_bag_record_f0();
@@ -682,27 +637,14 @@ pub fn apply_staged_patches(
             out_to_bag.push((it, payload));
         }
 
-        // Write into lowest free destination slots
-        let mut sh_cursor = 0usize;
-        for (it, payload) in out_to_sh {
-            let dst_slot = loop {
-                if sh_cursor >= STOREHOUSE_SLOTS {
-                    return Err(PatchError::CapacityExceeded {
-                        target_label: "仓库".to_string(),
-                        current: sh_occ,
-                        limit: STOREHOUSE_CAPACITY_LIMIT,
-                        requested: 1,
-                        overflow: 1,
-                    });
-                }
-                let off = sh_base + sh_cursor * STOREHOUSE_STRIDE;
-                let iid = u16::from_le_bytes(patched_plain[off..off + 2].try_into().unwrap());
-                let cand = sh_cursor;
-                sh_cursor += 1;
-                if iid == 0 {
-                    break cand;
-                }
-            };
+        // Allocate after vacating both sources so a full inventory can still swap.
+        let sh_slots = transfer_destinations(
+            &patched_plain, bag_base, sh_base, TransferDirection::ToStorehouse, out_to_sh.len(),
+        )?;
+        let bag_slots = transfer_destinations(
+            &patched_plain, bag_base, sh_base, TransferDirection::ToBackpack, out_to_bag.len(),
+        )?;
+        for ((it, payload), dst_slot) in out_to_sh.into_iter().zip(sh_slots) {
             let dst_off = sh_base + dst_slot * STOREHOUSE_STRIDE;
             patched_plain[dst_off..dst_off + STOREHOUSE_STRIDE].copy_from_slice(&payload);
             allowed_ranges.push((dst_off, dst_off + STOREHOUSE_STRIDE));
@@ -717,26 +659,7 @@ pub fn apply_staged_patches(
             });
         }
 
-        let mut bag_cursor = 0usize;
-        for (it, payload) in out_to_bag {
-            let dst_slot = loop {
-                if bag_cursor >= BAG_SLOTS {
-                    return Err(PatchError::CapacityExceeded {
-                        target_label: "背包".to_string(),
-                        current: bag_occ,
-                        limit: BACKPACK_CAPACITY_LIMIT,
-                        requested: 1,
-                        overflow: 1,
-                    });
-                }
-                let off = bag_base + bag_cursor * BAG_STRIDE;
-                let iid = u16::from_le_bytes(patched_plain[off..off + 2].try_into().unwrap());
-                let cand = bag_cursor;
-                bag_cursor += 1;
-                if iid == 0 {
-                    break cand;
-                }
-            };
+        for ((it, payload), dst_slot) in out_to_bag.into_iter().zip(bag_slots) {
             let dst_off = bag_base + dst_slot * BAG_STRIDE;
             patched_plain[dst_off..dst_off + STOREHOUSE_STRIDE].copy_from_slice(&payload);
             patched_plain[dst_off + STOREHOUSE_STRIDE..dst_off + BAG_STRIDE]
@@ -787,6 +710,7 @@ pub fn apply_staged_patches(
     let after = parse_user_save(&verified_plain, "<staged-verify>", catalog)?;
     if after.capabilities.inventory_error.is_some() || !after.capabilities.record_headers_valid
         || after.items.len() != snapshot.items.len()
+        || (snapshot.capabilities.transfer_enabled && !after.capabilities.transfer_enabled)
         || (snapshot.capabilities.write_lock_enabled && !after.capabilities.write_lock_enabled)
         || (snapshot.capabilities.native_set_write_enabled && !after.capabilities.native_set_write_enabled)
     {
@@ -1055,6 +979,72 @@ mod tests {
         .expect("unlock patch");
         assert_eq!(restored.new_checksum, out.old_checksum);
         assert_eq!(restored.encrypted_bytes, enc);
+    }
+
+    #[test]
+    fn transfer_paths_use_standard_before_residual_and_refuse_unknown_slots() {
+        let cat = synthetic_catalog();
+        let mut plain = decrypt_user_save(&build_synthetic_encrypted_save()).unwrap();
+        let snap = parse_user_save(&plain, "synthetic", &cat).unwrap();
+        let bag = snap.anchors.backpack_offset;
+        let direction = TransferDirection::ToBackpack;
+        let incoming: Vec<_> = snap.items.iter()
+            .filter(|i| i.location == ItemLocation::Storehouse)
+            .map(|i| TransferItemRef { uid: i.uid, inv_index: i.inv_index })
+            .collect();
+        let staged: Vec<_> = incoming.iter().map(|i| StagedTransferOp {
+            uid: i.uid, inv_index: i.inv_index, direction,
+        }).collect();
+
+        // Only the last slot is standard. The two lowest residuals have different formats.
+        let first = bag + 7 * BAG_STRIDE;
+        let last = bag + (BAG_SLOTS - 1) * BAG_STRIDE;
+        let mut residual = build_empty_bag_record_f0();
+        residual[0x0E] = 3;
+        for record in plain[first..last].chunks_exact_mut(BAG_STRIDE) {
+            record.copy_from_slice(&residual);
+        }
+        plain[first + BAG_STRIDE + 0x0E] = 0;
+        plain[first + BAG_STRIDE + 0x18] = 0;
+        plain[first + BAG_STRIDE + 0x43] = 0xB7;
+        plain[last..last + BAG_STRIDE].copy_from_slice(&build_empty_bag_record_f0());
+        patch_user_checksum(&mut plain).unwrap();
+        let direct = |raw: &[u8]| apply_transfer_patches(raw, &incoming, direction, &cat);
+        let batch = |raw: &[u8]| apply_staged_patches(raw, &[], &staged, &[], &[], &cat);
+        let single = direct(&plain).unwrap();
+        let combined = batch(&plain).unwrap();
+        for (bytes, changes) in [
+            (single.encrypted_bytes, single.changes),
+            (combined.encrypted_bytes, combined.transfer_changes),
+        ] {
+            assert_eq!(changes.iter().map(|c| c.to_slot).collect::<Vec<_>>(), [BAG_SLOTS - 1, 7, 8]);
+            let after = decrypt_user_save(&bytes).unwrap();
+            assert!(after[first + 2 * BAG_STRIDE..last] == plain[first + 2 * BAG_STRIDE..last]);
+            assert!(parse_user_save(&bytes, "after", &cat).unwrap().capabilities.transfer_enabled);
+        }
+
+        plain[first + 0x0E] = 2;
+        patch_user_checksum(&mut plain).unwrap();
+        assert!(matches!(direct(&plain), Err(PatchError::UnsupportedLayout)));
+        assert!(matches!(batch(&plain), Err(PatchError::UnsupportedLayout)));
+    }
+
+    #[test]
+    fn storehouse_prefers_standard_then_tagged_then_verified_residuals() {
+        let mut store = vec![0u8; STOREHOUSE_STRIDE * STOREHOUSE_SLOTS];
+        let mut residual = build_empty_item_record_e8();
+        residual[0x18] = 0;
+        residual[0x36] = 0xAE;
+        residual[0xD7] = 0xFF;
+        for record in store.chunks_exact_mut(STOREHOUSE_STRIDE) {
+            record.copy_from_slice(&residual);
+        }
+        store[STOREHOUSE_STRIDE + 0x18] = 2;
+        store[3 * STOREHOUSE_STRIDE..4 * STOREHOUSE_STRIDE].fill(0);
+        let select = |n| transfer_destinations(&store, 0, 0, TransferDirection::ToStorehouse, n);
+        assert_eq!(select(1).unwrap(), [3]);
+        assert_eq!(select(4).unwrap(), [3, 1, 0, 2]);
+        assert!(matches!(select(STOREHOUSE_SLOTS + 1), Err(PatchError::InsufficientWritableSlots(_))));
     }
 
     #[test]

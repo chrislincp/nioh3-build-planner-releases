@@ -3,7 +3,7 @@
 use crate::lfmb::{GameCatalog, ItemKind};
 use crate::parser::{
     InventoryItem, NativeEquipmentSet, SaveSnapshot, ShortcutPages, SET_EQ_TO_SC_OFFSET, SET_NAME_TO_EQ_OFFSET,
-    SET_STRIDE, STOREHOUSE_STRIDE, V302_SETS_HINT,
+    SET_STRIDE, STOREHOUSE_STRIDE,
 };
 use crate::patch::PatchError;
 use serde::{Deserialize, Serialize};
@@ -47,77 +47,115 @@ impl NativeTable {
         start..start + SET_STRIDE
     }
 
-    fn slot_structure_valid(&self, record: &[u8], range_start: usize, set: &NativeEquipmentSet) -> bool {
-        if record[..4] != [1, 0, 0, 0] || set.file_offset != range_start + NAME_OFFSET {
-            return false;
-        }
-        if self.first_name() != V302_SETS_HINT {
-            let gear = NAME_OFFSET + SET_NAME_TO_EQ_OFFSET;
-            let cores = gear + SET_EQ_TO_SC_OFFSET;
-            let occupied = |base: usize, count: usize| {
-                (0..count)
-                    .filter(|i| {
-                        let offset = base + i * STOREHOUSE_STRIDE;
-                        record[offset..offset + 2] != [0, 0]
-                    })
-                    .count()
-            };
-            if set.attributes.is_none()
-                || occupied(gear, 23) != set.items.len()
-                || occupied(cores, 8) != set.soul_cores.len()
-                || set.items.iter().any(|r| r.set_slot == 11)
-            {
-                return false;
-            }
-        }
-        true
+    pub(crate) fn inactive(self, plain: &[u8], index: usize) -> bool {
+        plain[self.slot(index)][..4] == [0; 4]
     }
 
-    /// Structural check sufficient to read Battle Preparation item references for
-    /// inventory lock/unlock protection: allows sold/disassembled items (`missing_count > 0`)
-    /// and residual bytes inside deleted/empty slots (`record[..4] == [0, 0, 0, 0]`).
-    pub(crate) fn references_valid(self, plain: &[u8], sets: &[NativeEquipmentSet]) -> bool {
-        for index in 0..SLOT_COUNT {
-            let range = self.slot(index);
-            let record = &plain[range.clone()];
-            let Some(set) = sets.iter().find(|s| s.index == index) else {
-                if record[..4] != [0, 0, 0, 0] {
-                    return false;
-                }
-                continue;
-            };
-            if !self.slot_structure_valid(record, range.start, set) {
-                return false;
-            }
-        }
-        true
-    }
-
-    // Return empty slots only if all 20 records agree with the parsed snapshot.
-    // Allows old sets to contain already-disassembled items (`missing_count > 0`)
-    // as long as table structure and slot boundaries match completely.
-    pub(crate) fn checked_slots(
+    // Table identity is global. Slot validity only governs that record, except
+    // that untrusted references prevent proving which inventory items are safe.
+    pub(crate) fn inspect(
         self,
         plain: &[u8],
         sets: &[NativeEquipmentSet],
-    ) -> Option<Vec<usize>> {
-        let mut empty = Vec::new();
+        catalog: &GameCatalog,
+    ) -> NativeSlots {
+        let mut slots = NativeSlots::default();
+        let mut names = Vec::new();
+        let gear = NAME_OFFSET + SET_NAME_TO_EQ_OFFSET;
+        let cores = gear + SET_EQ_TO_SC_OFFSET;
         for index in 0..SLOT_COUNT {
             let range = self.slot(index);
             let record = &plain[range.clone()];
-            let Some(set) = sets.iter().find(|s| s.index == index) else {
-                if record.iter().any(|&byte| byte != 0) {
-                    return None;
+            let equipment = &record[gear..gear + 23 * STOREHOUSE_STRIDE];
+            let soul_cores = &record[cores..cores + 8 * STOREHOUSE_STRIDE];
+            if record[..4] == [0; 4] {
+                if record.iter().all(|&b| b == 0) {
+                    slots.empty.push(index);
+                } else if only_name_remains(record) {
+                    names.push(index);
+                } else if !references_match(equipment, &[], catalog)
+                    || !references_match(soul_cores, &[], catalog)
+                {
+                    slots.issues[index] = Some(NativeSlotIssue::References);
                 }
-                empty.push(index);
+                // Preserve unknown inactive records even when no items are at risk.
                 continue;
-            };
-            if !self.slot_structure_valid(record, range.start, set) {
-                return None;
             }
+            let set = sets.iter().find(|s| s.index == index);
+            slots.issues[index] = match set {
+                Some(s) if record[..4] == [1, 0, 0, 0]
+                    && s.file_offset == range.start + NAME_OFFSET
+                    && references_match(equipment, &s.items, catalog)
+                    && references_match(soul_cores, &s.soul_cores, catalog)
+                    && !s.items.iter().any(|r| r.set_slot == 11) =>
+                {
+                    s.attributes.is_none().then_some(NativeSlotIssue::Attributes)
+                }
+                _ => Some(NativeSlotIssue::References),
+            };
         }
-        (empty.len() + sets.len() == SLOT_COUNT).then_some(empty)
+        slots.empty.extend(names);
+        slots
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeSlotIssue {
+    Attributes,
+    References,
+}
+
+#[derive(Default)]
+pub(crate) struct NativeSlots {
+    pub empty: Vec<usize>,
+    pub issues: [Option<NativeSlotIssue>; SLOT_COUNT],
+}
+
+impl NativeSlots {
+    pub fn references_valid(&self) -> bool {
+        !self.issues.contains(&Some(NativeSlotIssue::References))
+    }
+}
+
+// A name alone is recognizable only if the entire rest of the inactive
+// record, including the padding after the UTF-16 string, is zero.
+fn only_name_remains(record: &[u8]) -> bool {
+    let (prefix, rest) = record.split_at(NAME_OFFSET);
+    let (name, suffix) = rest.split_at(NAME_SIZE);
+    if prefix.iter().chain(suffix).any(|&b| b != 0) {
+        return false;
+    }
+    let units: Vec<_> = name.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+    units[end..].iter().all(|&u| u == 0)
+        && String::from_utf16(&units[..end]).is_ok_and(|s| !s.trim().is_empty() && !s.chars().any(char::is_control))
+}
+
+// A well-formed reference may point to an item that was later sold. Check
+// raw identities against parsed references, independently of current ownership.
+fn references_match(
+    raw: &[u8],
+    parsed: &[crate::parser::NativeSetItemRef],
+    catalog: &GameCatalog,
+) -> bool {
+    let mut refs = parsed.iter();
+    for (index, slot) in raw.chunks_exact(STOREHOUSE_STRIDE).enumerate() {
+        let id = u16::from_le_bytes([slot[0], slot[1]]);
+        let uid = u32::from_le_bytes(slot[0x28..0x2c].try_into().unwrap());
+        // Empty equipment positions can retain the game's FF sentinel and
+        // old effect values. They are never allocated as whole set vacancies.
+        if id == 0 && (slot.iter().all(|&b| b == 0) || crate::parser::has_empty_item_marker(slot)) {
+            continue;
+        }
+        if !crate::parser::native_item_header_valid(slot, index, catalog)
+            || matches!(uid, 0 | u32::MAX)
+            || !refs.next().is_some_and(|r| r.set_slot == index && r.item_id == id && r.uid == uid)
+        {
+            return false;
+        }
+    }
+    refs.next().is_none()
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -347,6 +385,7 @@ impl NativeLoadout {
                     inventory
                         .native_sets
                         .iter()
+                        .filter(|s| s.write_issue.is_none())
                         .find_map(|s| (0..16).find_map(|j| sample(&plain[s.file_offset..], j)))
                 });
             if let Some((id, count)) = known {
@@ -396,10 +435,12 @@ pub(crate) fn apply(
         .filter(|t| {
             snapshot.capabilities.native_set_write_enabled
                 && Some(t.first_name()) == snapshot.anchors.equipment_sets_offset
-                && t.checked_slots(original, &snapshot.native_sets).as_ref()
-                    == Some(&snapshot.native_empty_slots)
         })
         .ok_or_else(|| invalid("战斗准备表位置或槽位未通过复核，已中止写入"))?;
+    let slots = table.inspect(original, &snapshot.native_sets, catalog);
+    if slots.empty != snapshot.native_empty_slots {
+        return Err(invalid("战斗准备空槽已变化，已中止写入"));
+    }
     let removed: HashSet<_> = deletes.iter().copied().collect();
     let mut used = HashSet::new();
     if removed.len() != deletes.len() || deletes.iter().any(|&i| i >= SLOT_COUNT) {
@@ -414,21 +455,19 @@ pub(crate) fn apply(
             return Err(invalid("战斗准备槽位越界或操作冲突"));
         }
     }
-    let existing = |index: usize| {
-        snapshot
-            .native_sets
-            .iter()
-            .find(|s| {
-                s.index == index
-                    && index < SLOT_COUNT
-                    && original[table.slot(index).start..table.slot(index).start + 4]
-                        == [1, 0, 0, 0]
-            })
-            .ok_or(PatchError::NativeSetNotFound(index))
+    let existing = |index: usize, rename: bool| {
+        let set = snapshot.native_sets.iter()
+            .find(|s| s.index == index && index < SLOT_COUNT && !table.inactive(original, index))
+            .ok_or(PatchError::NativeSetNotFound(index))?;
+        match slots.issues[index] {
+            Some(NativeSlotIssue::References) => Err(invalid(format!("战斗准备 #{} 的物品引用无法核对，原槽位只读", index + 1))),
+            Some(NativeSlotIssue::Attributes) if !rename => Err(invalid(format!("战斗准备 #{} 的加点无法核对，仅可重命名", index + 1))),
+            _ => Ok(set),
+        }
     };
     let mut deleted = vec![];
     for &index in deletes {
-        let found = existing(index)?;
+        let found = existing(index, false)?;
         let range = table.slot(index);
         allowed.push((range.start, range.end));
         patched[range].fill(0);
@@ -462,12 +501,12 @@ pub(crate) fn apply(
                 {
                     return Err(invalid("新增目标槽位非空"));
                 }
-                existing(base_index)?;
+                existing(base_index, false)?;
                 allowed.push((range.start, range.end));
                 original[table.slot(base_index)].to_vec()
             }
             NativeChange::Overwrite { .. } | NativeChange::Rename => {
-                existing(edit.index)?;
+                existing(edit.index, matches!(edit.change, NativeChange::Rename))?;
                 allowed.push((start, start + NAME_SIZE));
                 original[range.clone()].to_vec()
             }
@@ -533,7 +572,7 @@ pub(crate) fn verify(
             .find(|s| s.index == edit.index && s.name == edit.name)
             .ok_or_else(|| invalid("战斗准备名称重读不一致"))?;
         if let Some(loadout) = edit.loadout() {
-            if set.missing_count != 0 {
+            if set.write_issue.is_some() || set.missing_count != 0 {
                 return Err(invalid("写入后战斗准备存在缺失引用"));
             }
             if set.attributes.as_ref() != Some(&loadout.attributes)
@@ -581,14 +620,80 @@ mod tests {
         checksum::patch_user_checksum,
         crypto::decrypt_user_save,
         fixtures::{build_synthetic_encrypted_save, synthetic_catalog},
-        parser::parse_user_save,
+        parser::{parse_user_save, V302_SETS_HINT},
         patch::apply_staged_patches,
     };
+
+    #[test]
+    fn native_slot_issues_are_isolated_but_uncertain_references_block_unlocks() {
+        use crate::patch::LockPatchOp;
+
+        let catalog = synthetic_catalog();
+        let mut plain = decrypt_user_save(&build_synthetic_encrypted_save()).unwrap();
+        let table = locate_table(&plain).unwrap();
+        let slot = |i| table.slot(i);
+        let name = |i| slot(i).start + NAME_OFFSET;
+        plain.copy_within(slot(0), slot(1).start);
+        // Only the set with bad stats uses this otherwise unprotected bag weapon.
+        let bag_weapon = 0x270306 + 2 * crate::parser::BAG_STRIDE;
+        plain[bag_weapon + crate::patch::LOCK_FLAG_OFFSET] |= crate::patch::LOCK_FLAG_BIT;
+        plain.copy_within(bag_weapon..bag_weapon + STOREHOUSE_STRIDE, name(0) + SET_NAME_TO_EQ_OFFSET);
+        plain[name(0) + STATS] = 0;
+        plain[name(2)..name(2) + 2].copy_from_slice(&('旧' as u16).to_le_bytes());
+        plain[name(3)..name(3) + 2].copy_from_slice(&0xd800u16.to_le_bytes());
+        plain[name(4)] = b'A';
+        plain[name(4) + 4] = b'B';
+        plain[slot(5).end - 1] = 1;
+        patch_user_checksum(&mut plain).unwrap();
+        let snap = parse_user_save(&plain, "stats", &catalog).unwrap();
+        assert_eq!(snap.native_sets.len(), 2);
+        assert_eq!(snap.native_sets[0].write_issue, Some(NativeSlotIssue::Attributes));
+        assert_eq!(snap.native_sets[1].write_issue, None);
+        assert_eq!(snap.native_empty_slots, (6..20).chain([2]).collect::<Vec<_>>());
+        assert!(snap.capabilities.write_lock_enabled && snap.capabilities.bulk_unlock_enabled);
+        let protected = snap.items.iter().find(|i| i.uid == 0x10003).unwrap();
+        assert!(protected.locked && !protected.can_bulk_unlock());
+        assert_eq!(protected.referenced_by_sets, [snap.native_sets[0].name.clone()]);
+        let unlock = LockPatchOp { uid: protected.uid, inv_index: protected.inv_index, set_locked: false };
+        assert!(matches!(apply_staged_patches(&plain, &[unlock], &[], &[], &[], &catalog), Err(PatchError::InUse(_))));
+        let lock = LockPatchOp { uid: 0x10002, inv_index: 0x1002, set_locked: true };
+        let out = apply_staged_patches(&plain, &[lock.clone()], &[], &[], &[], &catalog).unwrap();
+        let locked = parse_user_save(&out.encrypted_bytes, "locked", &catalog).unwrap();
+        assert!(locked.items.iter().any(|i| i.uid == lock.uid && i.locked));
+
+        let rename = |index| NativeEdit { index, name: "独立改名".into(), change: NativeChange::Rename };
+        let gear = name(0) + SET_NAME_TO_EQ_OFFSET;
+        for offset in [slot(0).start, gear + 4, gear + SET_EQ_TO_SC_OFFSET + 0x30, name(5) + SET_NAME_TO_EQ_OFFSET] {
+            let old = plain[offset];
+            plain[offset] = 9;
+            let sets = &snap.native_sets;
+            let slots = table.inspect(&plain, sets, &catalog);
+            assert!(!slots.references_valid(), "offset {offset:x}");
+            plain[offset] = old;
+        }
+        plain[gear + 4] = 0;
+        patch_user_checksum(&mut plain).unwrap();
+        let broken = parse_user_save(&plain, "broken", &catalog).unwrap();
+        assert_eq!(broken.native_sets[0].write_issue, Some(NativeSlotIssue::References));
+        assert!(!broken.capabilities.write_lock_enabled && !broken.capabilities.bulk_unlock_enabled);
+        assert!(broken.capabilities.native_set_write_enabled);
+        assert!(apply_staged_patches(&plain, &[lock], &[], &[], &[], &catalog).is_err());
+        for (edits, deletes) in [(vec![rename(1), rename(0)], vec![]), (vec![], vec![0])] {
+            assert!(apply(&plain, &mut plain.clone(), &broken, &catalog, &edits, &deletes, &mut vec![]).is_err());
+        }
+        let out = apply_staged_patches(&plain, &[], &[], &[], &[rename(1)], &catalog).unwrap();
+        let after = decrypt_user_save(&out.encrypted_bytes).unwrap();
+        assert!(after[slot(0)] == plain[slot(0)]);
+        assert!(after[slot(2).start..slot(19).end] == plain[slot(2).start..slot(19).end]);
+    }
 
     #[test]
     fn native_batch_checks_boundaries_inputs_and_roundtrip() {
         let mut plain = decrypt_user_save(&build_synthetic_encrypted_save()).unwrap();
         let mut catalog = synthetic_catalog();
+        // Exercise an arbitrary origin word during creation and overwrite.
+        let scroll = parse_user_save(&plain, "source", &catalog).unwrap().anchors.scrolls_offset.unwrap();
+        plain[scroll + 4..scroll + 6].copy_from_slice(&0xabcdu16.to_le_bytes());
         // Populate character signatures, two more occupied slots and opaque metadata.
         plain[0x28..0x2c].copy_from_slice(&1u32.to_le_bytes());
         for (offset, tag) in [(0x3ddfddusize, 0x607e11ffu32), (0x3ddfdd + 40, 0x614d187e)] {
@@ -709,7 +814,7 @@ mod tests {
             },
             &[],
         );
-        for field in 0..6 {
+        for field in 0..7 {
             let mut bad = l.clone();
             match field {
                 0 => bad.attributes[0] = 7,
@@ -717,7 +822,11 @@ mod tests {
                 2 => bad.samurai[1] = bad.samurai[0].clone(),
                 3 => bad.shortcuts[0][0] = Some("未知快捷键".into()),
                 4 => bad.samurai_guardian_spirit_id = Some(137), // ninja-only spirit in samurai slot
-                _ => bad.ninja_guardian_spirit_id = Some(99999), // unknown spirit ID
+                5 => bad.ninja_guardian_spirit_id = Some(99999), // unknown spirit ID
+                _ => {
+                    // Unrevealed scroll, even though its identity matches.
+                    bad.ninja[10] = Some(NativeItem { uid: 0x40002, inv_index: 0x3002, item_id: 0xd523 });
+                }
             }
             reject(
                 NativeEdit {
@@ -772,6 +881,10 @@ mod tests {
         );
         assert_eq!(parsed.native_sets[0].name, "测".repeat(32));
         assert_eq!(parsed.native_sets[3].items[1].set_slot, 22);
+        for index in [2, 19] {
+            let offset = slot(index).start + NAME_OFFSET + SET_NAME_TO_EQ_OFFSET + 22 * STOREHOUSE_STRIDE;
+            assert_eq!(&out[offset..offset + STOREHOUSE_STRIDE], &plain[scroll..scroll + STOREHOUSE_STRIDE]);
+        }
         assert!(parsed.native_sets[1].soul_cores.is_empty());
         assert_eq!(parsed.native_sets[1].shortcuts.as_ref(), Some(&l.shortcuts));
         assert!(parsed.checksum_valid);

@@ -340,6 +340,10 @@ pub fn build_synthetic_encrypted_save() -> Vec<u8> {
         plain[SYN_SETS_OFFSET + i * 2..SYN_SETS_OFFSET + i * 2 + 2]
             .copy_from_slice(&u.to_le_bytes());
     }
+    for (i, value) in [1u32, 6, 5, 5, 5, 5, 5, 5].into_iter().enumerate() {
+        let off = SYN_SETS_OFFSET + 0x1ed0 + i * 4;
+        plain[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
     let set_eq = SYN_SETS_OFFSET + SET_NAME_TO_EQ_OFFSET;
     // Copy Bag[0] first 0xE8 bytes into set slot 0
     let bag0_copy = plain[SYN_BAG_OFFSET..SYN_BAG_OFFSET + STOREHOUSE_STRIDE].to_vec();

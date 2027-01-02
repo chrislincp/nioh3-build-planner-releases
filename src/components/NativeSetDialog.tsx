@@ -18,17 +18,25 @@ type Props = {
 export function NativeSetDialog(props: Props) {
   const { sets, available, reserved, onClose, onStage } = props;
   const reused = sets.find((s) => s.index === available);
-  const targets = sets.filter((s) => !reserved.has(s.index));
+  const usable = sets.filter((s) => !s.write_issue);
+  const targets = usable.filter((s) => !reserved.has(s.index));
   const rename = props.mode === 'rename';
   const [target, setTarget] = useState(rename ? String(props.target.index) : '');
-  const [base, setBase] = useState(String(sets[0]?.index ?? ''));
+  const [base, setBase] = useState(String(usable[0]?.index ?? ''));
   const [name, setName] = useState(rename ? props.target.name : props.draftName);
   const [error, setError] = useState('');
   const creating = !rename && target === '';
   const label = rename ? '重命名' : creating ? '新增' : '覆盖';
-  const options = sets.map((s) => ({ value: String(s.index), label: `#${s.index + 1} · ${s.name}` }));
+  const options = usable.map((s) => ({ value: String(s.index), label: `#${s.index + 1} · ${s.name}` }));
+
+  const blocked = rename
+    ? props.target.write_issue === 'references' || reserved.has(props.target.index) || name.trim() === props.target.name
+    : creating
+      ? available == null || !options.some((option) => option.value === base)
+      : !targets.some((s) => String(s.index) === target);
 
   const submit = () => {
+    if (blocked) return;
     const clean = name.trim();
     if (!clean || clean.length > MAX_BUILD_NAME_LEN || /\p{Cc}/u.test(clean)) {
       setError(`请输入 1–${MAX_BUILD_NAME_LEN} 个字，不能包含控制字符。`);
@@ -87,15 +95,18 @@ export function NativeSetDialog(props: Props) {
         {creating && options.length > 0 && (
           <Select label="继承未编辑的设置" options={options} value={base} onChange={setBase} />
         )}
-        <div className="template-summary">
-          {rename ? '仅修改名称，保留全部配置。' : !sets.length ? '请先在游戏中保存一套战斗准备作为底版，再刷新存档。' :
-            creating && available == null ? '无可用槽位（游戏最多 20 套）。可覆盖已有战斗准备，或先暂存删除、撤销新增。' : (
+        <div className="template-summary native-set-summary">
+          {rename ? '仅修改名称，保留全部配置。' : !usable.length ? '没有可用底版。请先在游戏中保存一套正常的战斗准备，再刷新存档。' :
+            creating && available == null ? '没有可安全写入的空槽。可选择覆盖，或先暂存删除、撤销新增。' : (
               <>
                 {creating && reused && <div>写入时先删除「{reused.name}」，再将新方案放入该槽位。</div>}
                 <div>暂存当前双风格装备、绘卷、守护灵、魂核、加点与快捷键，空位也会同步。</div>
-                <div>武技分配、被动技能、忍术、称号恩惠与外观等未编辑字段沿用{creating ? '所选底版' : '目标槽'}（未选守护灵时也沿用底版）。</div>
+                <div>武技分配、被动技能、忍术、称号恩惠、外观及未选的守护灵沿用{creating ? '所选底版' : '目标槽'}。</div>
               </>
             )}
+          {!rename && usable.length > 0 && usable.length < sets.length && (
+            <div>已跳过 {sets.length - usable.length} 套无法核对加点或物品引用的战斗准备。</div>
+          )}
           <div>点击顶部「写入存档」并确认后才会修改文件。</div>
         </div>
         {error && <div role="alert" className="danger-box">{error}</div>}
@@ -104,11 +115,7 @@ export function NativeSetDialog(props: Props) {
           <Button
             variant="primary"
             type="submit"
-            disabled={
-              !name.trim() ||
-              (rename && name.trim() === props.target.name) ||
-              (creating && (available == null || !sets.length))
-            }
+            disabled={blocked || !name.trim()}
           >
             暂存{label}
           </Button>
